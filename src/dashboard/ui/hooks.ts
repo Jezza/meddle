@@ -1,6 +1,7 @@
 // chord references and state members as Preact hooks.
 import { type Dispatch, type StateUpdater, useEffect, useRef, useState } from "preact/hooks";
 import { createHost, webSocketLink, type AnyContract, type Host, type InputOf, type Readable, type Ref } from "@earendil-works/chord";
+import { type View, viewOf } from "./thread-model";
 
 /** A socket to the node the page came from at `path` (`/ws`, `/ws/node/<nodeId>`). */
 export function nodeSocket(path: string): WebSocket {
@@ -363,6 +364,25 @@ export function store(key: string, on: boolean): void {
     // a private window: remembered for this page only
   }
 }
+
+/** The thread view this browser picked (`storeView`); Compact where it never picked one, or storage is out of reach. */
+export function storedView(): View {
+  try {
+    return viewOf(localStorage.getItem(VIEW_KEY));
+  } catch {
+    return "compact";
+  }
+}
+
+export function storeView(view: View): void {
+  try {
+    localStorage.setItem(VIEW_KEY, view);
+  } catch {
+    // a private window: remembered for this page only
+  }
+}
+
+const VIEW_KEY = "meddle.view";
 
 export function errorText(err: unknown): string {
   return err instanceof Error ? err.message : String(err);

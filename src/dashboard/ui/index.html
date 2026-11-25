@@ -271,6 +271,8 @@
   .head-actions button { background: none; border-color: transparent; color: var(--muted); padding: 2px 7px; }
   .head-actions button:hover:not(:disabled) { color: var(--fg); background: var(--hover); }
   .head-actions button.on { border-color: var(--line-strong); color: var(--fg); }
+  .head-actions button.view { display: inline-flex; align-items: center; align-self: stretch; }
+  .head-actions button.view .ico { font-size: 16px; }
   .head-actions button.accept, .head-actions button.accept:hover:not(:disabled) { background: var(--accent); border-color: var(--accent); color: var(--on-accent); font-weight: 600; }
   .head-actions button.accept:hover:not(:disabled) { filter: brightness(1.1); }
   /* Accept and its ▾ (Accept's other ways), joined as one split button. */
@@ -420,6 +422,13 @@
   .hljs-attr, .hljs-attribute, .hljs-params { color: var(--hl-attr); }
   .hljs-deletion { color: var(--bad); }
   .thinking-text { white-space: pre-wrap; color: var(--muted); padding: 2px 0 2px 12px; border-left: 2px solid var(--line); }
+  /* Compact: thinking as a quote, and each run of calls one small line, the size of a turn's end, that opens to its rows. */
+  .thought { white-space: pre-wrap; color: var(--muted); margin: 6px 0 10px; padding-left: 12px; border-left: 3px solid var(--line-strong); }
+  .run { margin: 6px 0; font-size: 11.5px; color: var(--muted); }
+  .run > summary { list-style: none; display: inline-block; cursor: pointer; }
+  .run > summary::-webkit-details-marker { display: none; }
+  .run > summary:hover { color: var(--fg-soft); }
+  .run > .sub { margin-top: 4px; color: var(--fg); }
   .live .md { opacity: 0.9; }
   /* --stall (0 to 1, set by the page) blends the line from muted to red as a turn that should be streaming stays quiet. */
   .working { --stall: 0; display: flex; gap: 6px; align-items: center; height: 1.5em; font-size: 12.5px; white-space: nowrap; overflow: hidden;

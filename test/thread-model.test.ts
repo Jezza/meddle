@@ -1,8 +1,8 @@
 // test/thread-model.test.ts
 import { test, expect } from "bun:test";
 import {
-  activity, activityLine, agentEndNote, backgroundMeta, buildThread, callRuns, cwdOf, duration, editDiff, exitCode, exploredLine, foldSteps,
-  holdsCall, isRunning, keyOf, missingCalls, relativePath, toolSummary, toolTarget, type ThreadItem, type ToolItem, workspaceSource,
+  activity, activityLine, agentEndNote, backgroundMeta, buildThread, callRuns, compactSteps, cwdOf, duration, editDiff, exitCode, exploredLine, foldSteps,
+  holdsCall, isRunning, keyOf, missingCalls, relativePath, toolSummary, toolTarget, type ThreadItem, type ToolItem, viewOf, workspaceSource,
 } from "../src/dashboard/ui/thread-model";
 import type { Attachment } from "../src/blobs/attachment";
 
@@ -158,6 +158,46 @@ test("exploredLine counts what a run looked at by kind, a file read twice once",
     .toEqual({ text: "1 page, 1 file", running: true, failed: 1 });
   expect(toolSummary({ command: "cargo check\n--all" })).toBe("cargo check");
   expect(toolSummary({ prompt: "x".repeat(10) }, 4)).toBe("xxxx…");
+});
+
+test("compactSteps folds each run of calls into one line, keeps replies and thinking, drops what says nothing", () => {
+  const bash = tool("Bash", { command: "ls" });
+  const read = tool("Read", { file_path: "a" });
+  const edit = tool("Edit", { file_path: "b" }, { text: "no", isError: true });
+  const think: ThreadItem = { kind: "assistant", text: "", thinking: "hmm" };
+  const blank: ThreadItem = { kind: "assistant", text: "", thinking: "" };
+  const reply: ThreadItem = { kind: "assistant", text: "done", thinking: "why" };
+  const odd: ThreadItem = { kind: "unknown", type: "x", raw: {} };
+  expect(compactSteps([reply, bash, read, think, edit, blank, odd, reply])).toEqual([
+    reply, { kind: "run", steps: [bash, read] }, think, { kind: "run", steps: [edit] }, reply,
+  ]);
+  expect(keyOf(compactSteps([bash, read])[0]!)).toBe(bash.toolUseId);
+});
+
+test("compactSteps shows an agent's newest report after the run of its latest call; none while it has not reported", () => {
+  const agent = { ...tool("Agent", { description: "look" }), reports: ["first", "second"] };
+  const quiet = tool("Agent", { description: "still going" });
+  const bash = tool("Bash", { command: "ls" });
+  expect(compactSteps([agent, bash, quiet])).toEqual([
+    { kind: "run", steps: [agent, bash, quiet] },
+    { kind: "report", toolUseId: agent.toolUseId, text: "second" },
+  ]);
+  expect(keyOf(compactSteps([agent])[1]!)).toBe(`${agent.toolUseId}:report`);
+  // Resumed: the newest report follows the run of the SendMessage that resumed it.
+  const again = { ...tool("SendMessage", { to: "a" }), resumes: agent.toolUseId };
+  const said: ThreadItem = { kind: "assistant", text: "next" };
+  expect(compactSteps([agent, said, again])).toEqual([
+    { kind: "run", steps: [agent] }, said, { kind: "run", steps: [again] },
+    { kind: "report", toolUseId: agent.toolUseId, text: "second" },
+  ]);
+  expect(compactSteps([{ ...agent, reports: [] }])).toEqual([{ kind: "run", steps: [{ ...agent, reports: [] }] }]);
+});
+
+test("viewOf reads a stored view, Compact for anything else", () => {
+  expect(viewOf("raw")).toBe("raw");
+  expect(viewOf("detailed")).toBe("detailed");
+  expect(viewOf(null)).toBe("compact");
+  expect(viewOf("Raw")).toBe("compact");
 });
 
 test("an Edit's result keeps its patch and the original file", () => {

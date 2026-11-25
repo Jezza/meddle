@@ -9,7 +9,7 @@ import { type Dispatch, type StateUpdater, useContext, useEffect, useLayoutEffec
 import type { Attachment, PeerFrom, Prompt } from "../../blobs/attachment";
 import { type AgentEntry, type Live as LiveState, NodeObject, SessionObject, TaskObject } from "../../state/contracts";
 import { shortId } from "../../pool/ids";
-import { errorText, type Hosts, useAction, useDraft, useNow, useObject, useTick, useValue } from "./hooks";
+import { errorText, type Hosts, storedView, storeView, useAction, useDraft, useNow, useObject, useTick, useValue } from "./hooks";
 import { AgentsPanel } from "./Agents";
 import { agentSeconds, rootOf, toolCount } from "./agents-model";
 import { draftAttachments, readyToSend } from "./attach-model";
@@ -28,9 +28,9 @@ import { trainOffer } from "./train-model";
 import { UsageMeter } from "./Usage";
 import { contextMeter, readAgo, windowMeter } from "./usage-model";
 import {
-  activity, activityLine, agentEndNote, backgroundMeta, buildThread, callRuns, cwdOf, duration, EDITS, editDiff, exitCode, type Explored,
-  exploredLine, foldSteps, holdsCall, isAgentCall, isLook, isRunning, keyOf, missingCalls, type ShownItem, textLines, toolSummary, toolTarget,
-  type ToolItem, workspaceSource,
+  activity, activityLine, agentEndNote, backgroundMeta, buildThread, callRuns, compactSteps, cwdOf, duration, EDITS, editDiff, exitCode,
+  type Explored, exploredLine, foldSteps, holdsCall, isAgentCall, isLook, isRunning, keyOf, missingCalls, type ShownItem, textLines, toolSummary,
+  toolTarget, type ToolItem, type View, workspaceSource,
 } from "./thread-model";
 
 type NodeRef = Ref<typeof NodeObject>;
@@ -117,8 +117,9 @@ function TaskLoaded({ node, pool, task, session, tab }: { node: NodeRef; pool: P
   // The changes show only for a task with a project, live here: `changes` is [] otherwise.
   const switchable = manifest.projects.length > 0 && changes.length > 0;
   const showChanges = switchable && tab === "changes";
-  /** Shows every event in the thread, the ones it otherwise leaves out included. */
-  const [raw, setRaw] = useState(false);
+  /** How the thread shows, as this browser last picked. */
+  const [view, setView] = useState(storedView);
+  const pickView = (next: View) => { storeView(next); setView(next); };
   // What the composer holds, its text and its files, here so that a failed prompt's Edit can put them back. Both are
   // kept by task id, so that they are still there after another task (or a reload), and follow the task when it moves to
   // another node.
@@ -139,13 +140,13 @@ function TaskLoaded({ node, pool, task, session, tab }: { node: NodeRef; pool: P
     <div class="task">
       <TaskHead task={task} nodes={nodes} nodeId={nodeId} title={manifest.title} state={state} pendingCount={pending.length} moving={moving}
         partly={acceptance === "partly" && !archived && state !== "moved"} queue={queue} merge={manifest.merge !== undefined}
-        projects={manifest.projects.length} noRestore={noRestore} raw={raw} onRaw={() => setRaw(!raw)}
+        projects={manifest.projects.length} noRestore={noRestore} view={view} onView={pickView}
         changes={switchable ? { count: changeCount(changes), on: showChanges } : null} />
       {move !== null && <MoveBanner task={task} move={move} to={nameOf(move.to)} />}
       {showChanges ? <Changes task={task} /> : state === "moved" ? (
         <p class="pane-note">Moved to {movedTo === null ? "another node" : <a href={hashOf({ name: "task", nodeId: movedTo, id: manifest.id })}>{nameOf(movedTo)}</a>}.</p>
       ) : (
-        <Thread task={task} session={session} readOnly={archived} working={state === "running"} turnLive={live || state === "moving"} raw={raw}
+        <Thread task={task} session={session} readOnly={archived} working={state === "running"} turnLive={live || state === "moving"} view={view}
           agents={agents} focus={focus} setFocus={setFocus} after={<>
           {pending.map((p) => <PendingPanel key={p.requestId} task={task} pending={p} />)}
           {queued.map((prompt, i) => <Queued key={i} task={task} prompt={prompt} />)}
@@ -173,7 +174,7 @@ function TaskLoaded({ node, pool, task, session, tab }: { node: NodeRef; pool: P
 
 // ─── the head ───
 
-function TaskHead({ task, nodes, nodeId, title, state, pendingCount, moving, partly, queue, merge, projects, noRestore, raw, onRaw, changes }: {
+function TaskHead({ task, nodes, nodeId, title, state, pendingCount, moving, partly, queue, merge, projects, noRestore, view, onView, changes }: {
   task: TaskRef; nodes: PoolRef["nodes"]["value"]; nodeId: string; title: string; state: string; pendingCount: number; moving: boolean;
   /** A pushed branch contains the task's line for some of its projects, not all: nothing is archived yet. */
   partly: boolean;
@@ -185,7 +186,7 @@ function TaskHead({ task, nodes, nodeId, title, state, pendingCount, moving, par
   projects: number;
   /** Why the task cannot be restored (`restoreBlocked`), when it cannot. */
   noRestore: string | null;
-  raw: boolean; onRaw: () => void;
+  view: View; onView(view: View): void;
   /** The `Thread` / `Changes n` switch: the non-empty changes (no number for none), and whether they show; null hides it. */
   changes: { count: number; on: boolean } | null;
 }) {
@@ -193,6 +194,8 @@ function TaskHead({ task, nodes, nodeId, title, state, pendingCount, moving, par
   const [restoreAt, setRestoreAt] = useState<Anchor | null>(null);
   /** Where Accept's ▾ menu opens, while it is open. */
   const [acceptAt, setAcceptAt] = useState<Anchor | null>(null);
+  /** Where the view menu opens, while it is open. */
+  const [viewAt, setViewAt] = useState<Anchor | null>(null);
   const action = useAction();
   const archived = state === "archived";
   // Nothing to land: no change of the task's own is off the default branch (its work landed, or it has none yet).
@@ -237,7 +240,11 @@ function TaskHead({ task, nodes, nodeId, title, state, pendingCount, moving, par
               href={hashOf({ name: "task", nodeId, id: task.manifest.value.id, tab: "changes" })}>Changes{changes.count > 0 && ` ${changes.count}`}</a>
           </nav>
         )}
-        {!changes?.on && <button class={raw ? "on" : ""} aria-pressed={raw} title="All events" onClick={onRaw}>Raw</button>}
+        {!changes?.on && (
+          <button class={`view${view !== "compact" ? " on" : ""}`} title="View" aria-haspopup="menu" onClick={(e) => setViewAt({ el: e.currentTarget })}>
+            <Iconoir name="eye" />
+          </button>
+        )}
         {live && <button disabled={moving || action.busy} onClick={() => action.run(() => task.interrupt({}))}>■ Interrupt</button>}
         {/* Retry runs a parked turn (one that crashed the node too often) again, or carries on an idle task's last turn (interrupted or failed). */}
         {(live ? pendingCount === 0 : state === "idle") && !moving && (
@@ -267,6 +274,16 @@ function TaskHead({ task, nodes, nodeId, title, state, pendingCount, moving, par
       {restoreAt !== null && (
         <RestoreMenu task={task} nodes={nodes} holder={nodeId} anchor={restoreAt} onClose={() => setRestoreAt(null)} />
       )}
+      {viewAt !== null && (
+        <Popover anchor={viewAt} onClose={() => setViewAt(null)}>
+          {VIEWS.map(([v, label]) => (
+            <button key={v} class={`menu-item${v === view ? " on" : ""}`} onClick={() => { setViewAt(null); onView(v); }}>
+              <span class="menu-check">{v === view && "✓"}</span>
+              <span class="menu-label">{label}</span>
+            </button>
+          ))}
+        </Popover>
+      )}
       {acceptAt !== null && (
         <Popover anchor={acceptAt} onClose={() => setAcceptAt(null)}>
           <MenuItem onClick={() => { setAcceptAt(null); void action.run(() => task.accept({ continue: true })); }}>
@@ -277,6 +294,9 @@ function TaskHead({ task, nodes, nodeId, title, state, pendingCount, moving, par
     </PaneHead>
   );
 }
+
+/** The thread's views, as the view menu lists them. */
+const VIEWS: ReadonlyArray<readonly [View, string]> = [["compact", "Compact"], ["detailed", "Detailed"], ["raw", "Raw"]];
 
 /** What a move is doing at each step, in words. */
 function moveText(phase: string, to: string): string {
@@ -347,14 +367,14 @@ const aim = (toolUseId: string, agents: readonly AgentEntry[]) => (prev: Focus |
 
 const NO_AGENTS: readonly AgentEntry[] = [];
 
-function Thread({ task, session, readOnly, working, turnLive, raw, agents, focus, setFocus, after }: {
+function Thread({ task, session, readOnly, working, turnLive, view, agents, focus, setFocus, after }: {
   task: TaskRef; session: SessionRef; readOnly: boolean; working: boolean;
   /**
    * Whether the task's turn is live (`running`, `waiting`, or `moving` while its move waits for the turn): without it,
    * no Claude Code process is left to run the session's own calls, so none of them runs on.
    */
   turnLive: boolean;
-  raw: boolean;
+  view: View;
   agents: readonly AgentEntry[]; focus: Focus | null; setFocus: Dispatch<StateUpdater<Focus | null>>;
   after: preact.ComponentChildren;
 }) {
@@ -369,13 +389,13 @@ function Thread({ task, session, readOnly, working, turnLive, raw, agents, focus
 
   const events = useMemo(() => [...merged(seen, window).values()].sort((a, b) => a.seq - b.seq), [seen, window]);
   const items = useMemo(() => buildThread(events), [events]);
-  const blocks = useMemo(() => blocksOf(foldSteps(items, raw)), [items, raw]);
+  const blocks = useMemo(() => blocksOf(view === "compact" ? compactSteps(items) : foldSteps(items, view === "raw")), [items, view]);
   const byCall = useMemo(() => new Map(agents.map((a) => [a.toolUseId, a])), [agents]);
   // A read-only thread has no task to open a large file's diff from: its workspace is gone, and the read refused.
-  const view = useMemo((): ThreadContext => ({
-    cwd: cwdOf(events), raw, task: readOnly ? null : task, agents: byCall, focused: focus?.toolUseId || null,
+  const ctx = useMemo((): ThreadContext => ({
+    cwd: cwdOf(events), view, task: readOnly ? null : task, agents: byCall, focused: focus?.toolUseId || null,
     focus: (toolUseId) => setFocus(toolUseId === null ? null : aim(toolUseId, agents)),
-  }), [events, raw, task, readOnly, byCall, agents, focus, setFocus]);
+  }), [events, view, task, readOnly, byCall, agents, focus, setFocus]);
   const oldest = events[0]?.seq;
 
   // Kept at the bottom while you are there; left alone while you read further up.
@@ -486,7 +506,7 @@ function Thread({ task, session, readOnly, working, turnLive, raw, agents, focus
   /** Changes whenever anything streams or lands, so the activity line can tell a quiet turn from a busy one. */
   const pulse = `${events.at(-1)?.seq ?? 0}:${live?.text.length ?? -1}:${live?.thinking.length ?? -1}:${live?.block ?? ""}`;
   return (
-    <ThreadView.Provider value={view}>
+    <ThreadView.Provider value={ctx}>
     <div class="thread-scroll" ref={scroller}
       onScroll={(e) => { const el = e.currentTarget; stick.current = el.scrollHeight - el.scrollTop - el.clientHeight < 80; }}>
       <div class="thread">
@@ -529,7 +549,7 @@ function BlockView({ block, children }: { block: Block; children?: preact.Compon
   return <div class="msg claude">{items}{children}</div>;
 }
 
-/** Items keyed by their call where they have one, so a row you opened stays open as earlier items load or Raw toggles. */
+/** Items keyed by their call where they have one, so a row you opened stays open as earlier items load or the view changes. */
 function Items({ items }: { items: readonly ShownItem[] }) {
   return <>{items.map((item, i) => <ShownView key={keyOf(item) ?? i} item={item} />)}</>;
 }
@@ -574,12 +594,12 @@ export function Markdown({ text }: { text: string }) {
 }
 
 /**
- * What every row in the thread reads: the session's working directory (paths show relative to it), the Raw toggle,
+ * What every row in the thread reads: the session's working directory (paths show relative to it), the view,
  * the task, whose workspace a large file's diff opens from, and its agents, which an Agent row's state and numbers
  * come from.
  */
 type ThreadContext = {
-  cwd: string; raw: boolean; task: TaskRef | null;
+  cwd: string; view: View; task: TaskRef | null;
   /** The task's agents by the call that first started each (`AgentEntry.toolUseId`). */
   agents: ReadonlyMap<string, AgentEntry>;
   /** The call whose row the thread was last led to, highlighted; null for none. */
@@ -587,7 +607,7 @@ type ThreadContext = {
   /** Leads the thread to the row of an agent's call (as picking it in the agent list does); null lets go of it. */
   focus(toolUseId: string | null): void;
 };
-const ThreadView = createContext<ThreadContext>({ cwd: "", raw: false, task: null, agents: new Map(), focused: null, focus: () => {} });
+const ThreadView = createContext<ThreadContext>({ cwd: "", view: "detailed", task: null, agents: new Map(), focused: null, focus: () => {} });
 
 /**
  * Whether what holds a row still runs: the agent whose row holds it, or at the top the task's turn (`Thread`'s
@@ -597,6 +617,7 @@ const ThreadView = createContext<ThreadContext>({ cwd: "", raw: false, task: nul
 const AgentRuns = createContext(true);
 
 function ShownView({ item }: { item: ShownItem }) {
+  const { view } = useContext(ThreadView);
   switch (item.kind) {
     case "user":
       if (item.by !== "meddle") return <PromptBody text={item.text} attachments={item.attachments} />;
@@ -606,12 +627,17 @@ function ShownView({ item }: { item: ShownItem }) {
       // Another task's agent wrote it: under that task's name, leading to it.
       return <><div class="by"><PeerName from={item.from} /></div><PromptBody text={item.text} attachments={[]} /></>;
     case "assistant":
-      // Thinking alongside text is not shown; thinking on its own is, closed.
-      return item.text !== "" ? <Markdown text={item.text} /> : <Thinking text={item.thinking ?? ""} />;
+      // Thinking alongside text is not shown; thinking on its own is, closed (in Compact, open as a quote).
+      if (item.text !== "") return <Markdown text={item.text} />;
+      return view === "compact" ? <div class="thought">{item.thinking ?? ""}</div> : <Thinking text={item.thinking ?? ""} />;
     case "explored":
       return <ExploredRow steps={item.steps} />;
     case "tool":
       return <ToolRow tool={item} />;
+    case "run":
+      return <RunLine steps={item.steps} />;
+    case "report":
+      return <Markdown text={item.text} />;
     case "unknown":
       return (
         <details class="step">
@@ -640,6 +666,22 @@ function ShownView({ item }: { item: ShownItem }) {
   }
 }
 
+/**
+ * A run of calls in Compact: one small line counting them; open, their rows as Detailed draws them. Its rows render
+ * closed too, so the agent list's pick finds an agent's row in it and opens the line with it.
+ */
+function RunLine({ steps }: { steps: readonly ToolItem[] }) {
+  const ctx = useContext(ThreadView);
+  const detailed = useMemo((): ThreadContext => ({ ...ctx, view: "detailed" }), [ctx]);
+  const items = useMemo(() => foldSteps(steps), [steps]);
+  return (
+    <details class="run">
+      <summary>{steps.length} {steps.length === 1 ? "tool" : "tools"}</summary>
+      <div class="sub"><ThreadView.Provider value={detailed}><Items items={items} /></ThreadView.Provider></div>
+    </details>
+  );
+}
+
 /** The line a turn ends with: how it ended, and how long ago (the time itself on hover). */
 function TurnEnd({ text, at }: { text: string; at: string | undefined }) {
   useTick(10_000);
@@ -666,13 +708,13 @@ function StateText({ running, failed }: { running: boolean; failed: boolean }) {
   return running ? <span class="sr">running</span> : failed ? <span class="sr">failed</span> : null;
 }
 
-/** Calls that only look, folded: what they looked at in one row, each call inside; open by itself once one fails. */
+/** Calls that only look, folded: what they looked at in one row, each call inside; red, still closed, once one fails. */
 function ExploredRow({ steps }: { steps: Explored["steps"] }) {
   const agentRuns = useContext(AgentRuns);
   const line = exploredLine(steps);
   const running = line.running && agentRuns;
   return (
-    <details class={`step${line.failed > 0 ? " bad" : running ? " live" : ""}`} open={line.failed > 0}>
+    <details class={`step${line.failed > 0 ? " bad" : running ? " live" : ""}`}>
       <summary>
         <Chevron /><Icon name={running ? "running" : "search"} />
         <span class="verb">{running ? "Exploring" : "Explored"}</span>
@@ -688,8 +730,8 @@ function ExploredRow({ steps }: { steps: Explored["steps"] }) {
 
 /**
  * One call as a row: its icon (a spinner while it runs, a cross once it fails), its name, what it acted on, and what
- * came of it; open, its diff, output or subagent. A failed call opens by itself, and so does a landed change of at
- * most `SMALL_DIFF` lines. A `SendMessage` that resumed an agent is a `Message` row leading to the agent's own.
+ * came of it; open, its diff, output or subagent. A landed change of at most `SMALL_DIFF` lines opens by itself; a
+ * failed call stays closed, red: the agent says so when it matters. A `SendMessage` that resumed an agent is a `Message` row leading to the agent's own.
  */
 function ToolRow({ tool }: { tool: ToolItem }) {
   if (tool.messageTo !== undefined) return <TaskMessageRow tool={tool} to={tool.messageTo} />;
@@ -711,7 +753,7 @@ function TaskMessageRow({ tool, to }: { tool: ToolItem; to: string }) {
   const failed = tool.failed === true;
   const summary = typeof input.summary === "string" ? input.summary : "";
   return (
-    <details class={`step${failed ? " bad" : running ? " live" : ""}`} data-call={tool.toolUseId} open={failed}>
+    <details class={`step${failed ? " bad" : running ? " live" : ""}`} data-call={tool.toolUseId}>
       <summary title={typeof input.message === "string" ? input.message : undefined}>
         <Chevron /><Icon name={running ? "running" : failed ? "failed" : "agent"} /><StateText running={running} failed={failed} />
         <span class="verb">Message</span>
@@ -735,12 +777,12 @@ function resultMessage(text: string): string {
 /**
  * A call's row. A background call runs until its notice; an agent's, while the agent list says it does (by its
  * notices where the list has no entry for it, as on an older node), and it ends with the agent's report, its steps
- * folded beneath; a stopped or failed agent's row is red and open. A call in an agent that has finished, or at the top
+ * folded beneath; a stopped or failed agent's row is red, still closed. A call in an agent that has finished, or at the top
  * once the task's turn is not live, runs no longer (a background one's meta says "stopped"), unless the list says it
  * is an agent still running (`callRuns`).
  */
 function CallRow({ tool }: { tool: ToolItem }) {
-  const { cwd, raw, task, agents, focused, focus } = useContext(ThreadView);
+  const { cwd, view, task, agents, focused, focus } = useContext(ThreadView);
   const agentRuns = useContext(AgentRuns);
   const input = (tool.input ?? {}) as Record<string, unknown>;
   const edit = EDITS.includes(tool.name);
@@ -752,7 +794,7 @@ function CallRow({ tool }: { tool: ToolItem }) {
   const running = callRuns(entry?.state, isRunning(tool), agentRuns);
   const failed = stopped || (entry === undefined && tool.result?.isError === true);
   const diff = useMemo(() => edit ? editDiff(tool) : null, [edit, tool.input, tool.result]);
-  const children = useMemo(() => foldSteps(tool.children, raw), [tool.children, raw]);
+  const children = useMemo(() => foldSteps(tool.children, view === "raw"), [tool.children, view]);
 
   const kind = edit ? (tool.name === "Write" ? "write" : "edit") : tool.name === "Bash" ? "bash" : agent ? "agent" : isLook(tool) ? "search" : "tool";
   const target = toolTarget(tool, cwd);
@@ -800,7 +842,7 @@ function CallRow({ tool }: { tool: ToolItem }) {
   );
   return (
     <details class={`step${agent ? " agent" : ""}${failed ? " bad" : running ? " live" : ""}${isFocused ? " focus" : ""}`} data-call={tool.toolUseId}
-      open={failed || (landed && diff.added + diff.removed <= SMALL_DIFF)} onToggle={onToggle}>
+      open={landed && diff.added + diff.removed <= SMALL_DIFF} onToggle={onToggle}>
       <summary title={typeof input.file_path === "string" ? input.file_path : command}>
         <Chevron /><Icon name={running ? "running" : failed ? "failed" : kind} /><StateText running={running} failed={failed} />
         <span class="verb">{tool.name}</span>

@@ -441,7 +441,7 @@ export type Explored = { kind: "explored"; steps: Array<ToolItem | AssistantItem
  * A thread item as the view shows it: calls that only look fold with their neighbours into one `explored` row, and
  * every other call stays a row of its own.
  */
-export type ShownItem = ThreadItem | Explored;
+export type ShownItem = ThreadItem | Explored | Run | Report;
 
 /** What each call that only looks counts as in an "Explored" row, and the input field that tells two of them apart. */
 const LOOKS: Record<string, { one: string; many: string; key?: string }> = {
@@ -480,6 +480,66 @@ export function foldSteps(items: readonly ThreadItem[], raw = false): ShownItem[
       shown.push(item);
     }
   }
+  return shown;
+}
+
+/** How a thread shows: Compact (replies, thinking, each run of calls one line), Detailed (every call a row), Raw (and the
+ * events it does not know). */
+export type View = "compact" | "detailed" | "raw";
+
+/** The view a browser stored; Compact for none, or for anything that is not a view. */
+export function viewOf(stored: string | null): View {
+  return stored === "detailed" || stored === "raw" ? stored : "compact";
+}
+
+/** A run of calls with nothing between them, one line in Compact. */
+export type Run = { kind: "run"; steps: ToolItem[] };
+/** An agent's newest report, shown in Compact after the run of the agent's latest call. */
+export type Report = { kind: "report"; toolUseId: string; text: string };
+
+/**
+ * Compact's thread: replies and thinking as they are, each run of calls between them folded into one `run` item,
+ * followed by the newest report of each agent whose latest call is in it (its call, or the last `SendMessage` that
+ * resumed it). Thinking with no text, and messages the thread does not know, leave nothing.
+ */
+export function compactSteps(items: readonly ThreadItem[]): ShownItem[] {
+  // Each reported agent's latest call among the items, and the report it carries.
+  const reportAt = new Map<string, Report>();
+  for (const item of items) {
+    if (item.kind !== "tool") continue;
+    const agent = isAgentCall(item) ? item : undefined;
+    const text = agent?.reports?.at(-1);
+    if (agent !== undefined && text !== undefined) reportAt.set(agent.toolUseId, { kind: "report", toolUseId: agent.toolUseId, text });
+    else if (item.resumes !== undefined) {
+      const report = [...reportAt.entries()].find(([, r]) => r.toolUseId === item.resumes);
+      if (report !== undefined) {
+        reportAt.delete(report[0]);
+        reportAt.set(item.toolUseId, report[1]);
+      }
+    }
+  }
+  const shown: ShownItem[] = [];
+  let run: Run | null = null;
+  let reports: Report[] = [];
+  const close = () => {
+    if (run !== null) shown.push(run, ...reports);
+    run = null;
+    reports = [];
+  };
+  for (const item of items) {
+    if (item.kind === "unknown") continue;
+    if (item.kind === "assistant" && item.text === "" && (item.thinking ?? "") === "") continue;
+    if (item.kind !== "tool") {
+      close();
+      shown.push(item);
+      continue;
+    }
+    run ??= { kind: "run", steps: [] };
+    run.steps.push(item);
+    const report = reportAt.get(item.toolUseId);
+    if (report !== undefined) reports.push(report);
+  }
+  close();
   return shown;
 }
 
@@ -543,6 +603,8 @@ export function toolTarget(tool: ToolItem, cwd: string): string {
 export function keyOf(item: ShownItem): string | undefined {
   if (item.kind === "tool" || item.kind === "question") return item.toolUseId || undefined;
   if (item.kind === "explored") return item.steps.find((s): s is ToolItem => s.kind === "tool")?.toolUseId || undefined;
+  if (item.kind === "run") return item.steps[0]?.toolUseId || undefined;
+  if (item.kind === "report") return `${item.toolUseId}:report`;
   return undefined;
 }
 
