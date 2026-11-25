@@ -1154,12 +1154,27 @@ function withTask(
  * Every task of the pool as a table, node by node (this one first), archived ones after the others: id (its unique
  * prefix highlighted), state, node, host, projects (comma-separated, `-` for none) and title. An offline member's
  * tasks cannot be read: a line on stderr says how many it had when last heard of. One that is online but does not
- * answer within `REMOTE_TASKS_MS` is reported on stderr. No tasks, no output.
+ * answer within `REMOTE_TASKS_MS` is reported on stderr. No tasks, no output. `json`: one JSON array instead, each
+ * task's node by its full id, its host null when unknown, and its projects by id and name.
  */
-function taskList(): Promise<number> {
+function taskList(json: boolean): Promise<number> {
   return withNode(async (client) => {
     const pt = await collectTasks(client);
     for (const line of pt.unread) console.error(line);
+    if (json) {
+      console.log(JSON.stringify(pt.tasks.map((t) => {
+        const hostname = pt.nodes.find((n) => n.nodeId === t.nodeId)?.hostname;
+        return {
+          id: t.id,
+          state: t.state,
+          node: t.nodeId,
+          host: hostname === undefined || hostname === shortId(t.nodeId) ? null : hostname,
+          projects: t.projectIds.map((id, i) => ({ id, name: t.projects[i]! })),
+          title: t.title,
+        };
+      })));
+      return 0;
+    }
     if (pt.tasks.length === 0) return 0;
     const colour = wantsColour(process.stdout);
     const c = palette(colour);
@@ -1188,6 +1203,9 @@ type WindowEvent = { seq: number; message: unknown };
 /** How many of the newest events `task prompt` reads once the task is idle again; the turn's end is among them. */
 const SETTLE_EVENTS = 20;
 
+/** How many of the newest events `task watch` reads once the turn is over: as many as a session's window holds. */
+const WATCH_EVENTS = 200;
+
 /** What `task prompt` prints for a text queued for a task on its way to another node. */
 const QUEUED_FOR_MOVE = "queued; it runs once the task has arrived";
 
@@ -1200,19 +1218,20 @@ const QUEUED_FOR_MOVE = "queued; it runs once the task has arrived";
  * the node queued for a task it is moving away (or one that has moved before a `result` came) runs on the other node:
  * that is printed (`QUEUED_FOR_MOVE`) and the command succeeds. A text sent to a busy task waits to be taken (a steer,
  * or a prompt for a later turn): until the log shows it taken (a `user` event of that text), what other turns log is
- * printed but decides nothing, and the task going idle is not the end.
+ * printed but decides nothing, and the task going idle is not the end. Without `wait` it returns once the log shows the
+ * text taken (its `user` event): the turn that has it is running then, for `task watch` to follow.
  */
-function taskPrompt(text: string, prompt: string): Promise<number> {
-  return withTask(text, (host, socket, id) => promptOn(host, socket, id, prompt));
+function taskPrompt(text: string, prompt: string, wait: boolean): Promise<number> {
+  return withTask(text, (host, socket, id) => promptOn(host, socket, id, prompt, wait));
 }
 
 /** `taskPrompt` against the node holding the task, over `client` and the socket under it. */
-async function promptOn(client: Host, socket: WebSocket, id: string, text: string): Promise<number> {
+async function promptOn(client: Host, socket: WebSocket, id: string, text: string, wait: boolean): Promise<number> {
   {
     const task = await client.get(TaskObject, { id });
     const session = await client.get(SessionObject, { taskId: id });
     let printed = session.window.value.at(-1)?.seq ?? 0;
-    const finished = Promise.withResolvers<"done" | "queued">();
+    const finished = Promise.withResolvers<"done" | "queued" | "taken">();
     finished.promise.catch(() => {}); // a failed prompt leaves it unawaited when the socket then closes
     socket.addEventListener("close", () => finished.reject(new Error("the node closed the connection")));
     /** This attempt's messages reported a token fault: its error `result` waits for the node's `token_fault`. */
@@ -1230,8 +1249,10 @@ async function promptOn(client: Host, socket: WebSocket, id: string, text: strin
         printed = seq;
         const { type, subtype } = message as { type?: string; subtype?: string };
         console.error(subtype === undefined ? `${type}` : `${type}/${subtype}`);
+        const taken = type === "user" && (message as { message?: { content?: unknown } }).message?.content === text;
+        if (taken && !wait) return finished.resolve("taken");
         if (!ours) {
-          ours = type === "user" && (message as { message?: { content?: unknown } }).message?.content === text;
+          ours = taken;
           continue;
         }
         if (type === "meddle" && subtype === "token_fault" && provisional !== null) {
@@ -1290,6 +1311,94 @@ async function promptOn(client: Host, socket: WebSocket, id: string, text: strin
     }
     return 0;
   }
+}
+
+/** The states in which a task's turn may still be going: `task watch` follows it until the task leaves them. */
+const TURN_STATES: readonly string[] = ["running", "waiting", "moving", "receiving"];
+
+/** The events of the latest turn in `events`: from its newest `turn_started` on, or all of them when none is there. */
+function latestTurn(events: readonly WindowEvent[]): WindowEvent[] {
+  const start = events.findLastIndex(({ message }) => {
+    const m = message as { type?: unknown; subtype?: unknown };
+    return m.type === "meddle" && m.subtype === "turn_started";
+  });
+  return events.slice(Math.max(start, 0));
+}
+
+/**
+ * How a turn that is over ended, from its events: the last one that decides it wins. A `result` (a success is
+ * null), a `turn_failed`, a `turn_aborted`, or a `token_fault` that did not rerun the turn; undefined when none did.
+ */
+function turnEnd(events: readonly WindowEvent[]): string | null | undefined {
+  let end: string | null | undefined;
+  for (const { message } of events) {
+    const m = message as Record<string, unknown> & { type?: unknown; subtype?: unknown };
+    if (m.type === "result") {
+      const error = resultError(m);
+      end = error === null ? null : `the turn ended with ${error}`;
+    } else if (m.type === "meddle" && m.subtype === "turn_failed") end = `the turn failed: ${String(m.error)}`;
+    else if (m.type === "meddle" && m.subtype === "turn_aborted") end = "the turn was interrupted";
+    else if (m.type === "meddle" && m.subtype === "token_fault" && m.rerun !== true) end = `the turn ended: ${tokenFaultNotice(m)}`;
+  }
+  return end;
+}
+
+/**
+ * Follows a task's turn: prints its events from the turn's `turn_started` (in the session's window) on, until the
+ * task leaves `TURN_STATES`, then exits 0 when the turn ended with a successful `result` and prints that result's text,
+ * or fails with how it ended. On a task that is idle already it prints the last turn and how it ended. Each event is
+ * `type[/subtype]` on stderr, or with `json` a line of JSON on stdout (the event with its `seq`), and no result text.
+ */
+function taskWatch(text: string, json: boolean): Promise<number> {
+  return withTask(text, async (client, socket, id) => {
+    const task = await client.get(TaskObject, { id });
+    const session = await client.get(SessionObject, { taskId: id });
+    const finished = Promise.withResolvers<void>();
+    finished.promise.catch(() => {});
+    socket.addEventListener("close", () => finished.reject(new Error("the node closed the connection")));
+    let printed = 0;
+    let seen = false;
+    let turn: WindowEvent[] = [];
+    const follow = (events: readonly WindowEvent[]) => {
+      for (const event of events) {
+        if (event.seq <= printed) continue;
+        printed = event.seq;
+        seen = true;
+        const { type, subtype } = event.message as { type?: string; subtype?: string };
+        if (type === "meddle" && subtype === "turn_started") turn = [];
+        turn.push(event);
+        if (json) console.log(JSON.stringify({ seq: event.seq, ...(event.message as object) }));
+        else console.error(subtype === undefined ? `${type}` : `${type}/${subtype}`);
+      }
+    };
+    let settled = false;
+    /** Out of the turn's states: the database has every event the turn logged, so its newest say how it ended. */
+    const settle = async () => {
+      if (settled) return;
+      settled = true;
+      follow(await session.loadEarlier({ beforeSeq: Number.MAX_SAFE_INTEGER, limit: WATCH_EVENTS }));
+      const end = turnEnd(turn);
+      if (end === undefined) return finished.reject(new Error(seen ? "the turn ended with no result" : `${id} has run no turn`));
+      if (end !== null) return finished.reject(new Error(end));
+      const result = turn.findLast(({ message }) => (message as { type?: unknown }).type === "result")?.message as { result?: unknown };
+      if (!json && typeof result.result === "string") console.log(result.result);
+      finished.resolve();
+    };
+    follow(latestTurn(session.window.value));
+    const unsubscribe = [
+      session.window.subscribe(follow),
+      task.state.subscribe((state) => {
+        if (state === "waiting") console.error("waiting for an approval");
+        if (!TURN_STATES.includes(state)) settle().catch((err: Error) => finished.reject(err));
+      }),
+    ];
+    try {
+      await finished.promise;
+    } finally {
+      for (const stop of unsubscribe) stop();
+    }
+    return 0;
+  });
 }
 
 /** Runs the task's turn again after repeated crashes parked it; fails when none is parked. */
@@ -1885,8 +1994,17 @@ function route(args: string[]): (() => Promise<number>) | null {
       return createTask(parsed.title, parsed.projects, parsed.where, parsed.prompt, loose);
     };
   }
-  if (command === "task" && sub === "list" && rest.length === 0) return taskList;
-  if (command === "task" && sub === "prompt" && rest.length >= 2) return () => taskPrompt(rest[0]!, rest.slice(1).join(" "));
+  if (command === "task" && sub === "list" && (rest.length === 0 || (rest.length === 1 && rest[0] === "--json"))) {
+    return () => taskList(rest.length === 1);
+  }
+  if (command === "task" && sub === "watch") {
+    const ids = rest.filter((a) => a !== "--json");
+    if (ids.length === 1 && !ids[0]!.startsWith("--") && rest.length - ids.length <= 1) return () => taskWatch(ids[0]!, ids.length < rest.length);
+  }
+  if (command === "task" && sub === "prompt") {
+    const words = rest.filter((a) => a !== "--no-wait");
+    if (words.length >= 2) return () => taskPrompt(words[0]!, words.slice(1).join(" "), words.length === rest.length);
+  }
   if (command === "task" && sub === "retry" && rest.length === 1) return () => taskRetry(rest[0]!);
   if (command === "task" && sub === "move" && rest.length === 2 && rest[1] === "--cancel") return () => taskMoveCancel(rest[0]!);
   if (command === "task" && sub === "move" && rest.length === 2 && rest[1] === "--now") return () => taskMoveNow(rest[0]!);

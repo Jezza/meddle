@@ -338,25 +338,40 @@ const GROUPS: Group[] = [
           "tasks and has room, preferring the primary project's home. Without --title, the task gets two adjectives and " +
           "a noun at once, and with a prompt Claude Haiku then names it from the prompt (the first 60 characters of " +
           "the prompt's first line when it cannot), unless it was renamed by then. With a prompt it returns once the " +
-          "turn has started, not when it ends: follow it in the dashboard, or send the next prompt with `task prompt`. " +
+          "turn has started, not when it ends: follow it with `task watch` or in the dashboard. " +
           "Prints `task <id> on <short id>`.",
       },
       {
         name: "task list",
-        usage: ["task list"],
+        usage: ["task list [--json]"],
         summary: "Every task of the pool as a table: id, state, node, host, projects and title.",
         details:
           "Node by node (this one first), archived tasks after the others; each id's unique prefix is highlighted, and " +
           "every task command takes that prefix, from any node. A task is `idle`, " +
           "`running`, `waiting` (for an approval), `moving`, `receiving` or `archived`. An offline member's tasks cannot " +
-          "be read; a line on stderr says how many it had. Needs the node running.",
+          "be read; a line on stderr says how many it had. --json prints one JSON array instead: each task's id, state, " +
+          "node (its full id), host (null when unknown), projects (each with its id and name) and title. Needs the node " +
+          "running.",
       },
       {
         name: "task prompt",
-        usage: ["task prompt <id> <text>"],
+        usage: ["task prompt [--no-wait] <id> <text>"],
         summary: "Send a task a prompt and print its turn as it runs, until the turn ends.",
         details:
-          "Waits for the turn to end, so it suits scripts. A prompt sent while a turn is running goes into that turn.",
+          "Waits for the turn to end, so it suits scripts. A prompt sent while a turn is running goes into that turn. " +
+          "--no-wait returns once the turn that takes the prompt has it (at once on an idle task; on a busy one, when " +
+          "Claude takes it, which may be the next turn): follow that turn with `task watch`.",
+      },
+      {
+        name: "task watch",
+        usage: ["task watch <id> [--json]"],
+        summary: "Print a task's turn as it runs, until it ends; on an idle task, its last turn.",
+        details:
+          "Starts from the beginning of the running turn, so it suits following `task new <prompt>`, which returns once " +
+          "the turn has started. Prints each event's type on stderr, and exits 0 with the turn's result text on stdout " +
+          "when the turn succeeded, or 1 with how it ended. --json prints each event as a line of JSON on stdout (with " +
+          "its seq), the result among them. Says `waiting for an approval` on stderr when the task waits on you: answer " +
+          "it in the dashboard.",
       },
       {
         name: "task retry",

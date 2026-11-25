@@ -394,7 +394,7 @@ moved away); a node's among the roster; a project's among the pool's projects (a
 print each id's shortest unique prefix in bold magenta: what you need to type. (`NO_COLOR` turns colour off,
 `FORCE_COLOR` on.)
 
-The task commands (`task prompt`, `retry`, `move`, `archive`, `restore`, `delete`) work from any node: they act on
+The task commands (`task prompt`, `watch`, `retry`, `move`, `archive`, `restore`, `delete`) work from any node: they act on
 the node the task lives on (or is archived on), reaching it through this node as the dashboard does. A task named by
 its whole id that lives on this node needs no other node; a prefix is looked up across every online member. Nodes are
 named by short id and hostname in what they print, such as `moving e98d79415f8e to 164ff3e5ed (Gem)`; a machine
@@ -435,7 +435,9 @@ bun run src/cli.ts task new --title "Fix the flaky test" --project <project-id|n
 bun run src/cli.ts task new "Finish this" --project myproject --rev <rev> --edit   # works on that revision itself
 cd ~/src/myproject && bun run ~/src/meddle/src/cli.ts task new "Go on" --project myproject   # from your checkout's @
 bun run src/cli.ts task prompt <task-id> "Find out why test_sync is flaky and fix it"
-bun run src/cli.ts task list   # every task of the pool, with its state and node
+bun run src/cli.ts task prompt --no-wait <task-id> "Now add a test for it"   # returns once a turn has taken it
+bun run src/cli.ts task watch <task-id> [--json]   # follows the running turn (or prints the last) to its end
+bun run src/cli.ts task list [--json]   # every task of the pool, with its state and node
 bun run src/cli.ts task retry <task-id>   # runs a parked turn again, or carries on an idle task after an interrupt or failure
 bun run src/cli.ts task move <task-id> <node> [--now]   # moves the task to another node
 bun run src/cli.ts task archive <task-id>   # takes an idle task's folder off its node, keeps its log
@@ -450,7 +452,7 @@ bun run src/cli.ts train pause|resume [<project>]   # holds the train, or lets i
 `task new [<prompt>] [--title <t>] [--project <id|name> [--rev <rev>] [--edit]]... [--node <id|prefix> | --here]` creates a task, placed as
 [Where a new task runs](#where-a-new-task-runs) says. Given a prompt (the words that are not options), it sends it as
 the task's first turn, which starts on the node chosen, and prints `task <id> on <short id>` once the turn has
-started, not when it ends (follow it in the dashboard, or send the next prompt with `task prompt`); without one the
+started, not when it ends (follow it with `task watch` or in the dashboard); without one the
 task waits idle. Without `--title`, the task is created at once with two adjectives and a noun (`quiet amber otter`);
 given a prompt, Claude Haiku then names it from the prompt (one short query with the token of the node the task is on,
 alongside its first turn), or when that fails or takes over 20 seconds, the first 60 characters of the prompt's first
@@ -468,6 +470,25 @@ turn is being created, resumed or retried) waits for the task's next turn, one t
 one the turn ended without taking (it was killed, say). Until Claude takes it, a message shows as `queued` under the
 task's thread and is not in its log; it enters the log where Claude took it. Interrupt is what cuts a turn short.
 `task prompt` to a busy task waits for the turn that takes its text and follows that one to its end.
+`task prompt --no-wait` returns once the log shows its text taken: on an idle task as soon as the turn it starts has
+logged it, on a busy one once Claude takes it into the running turn or, when that turn cannot take it, once the next
+turn has. The turn that has it is then running, so a `task watch` after it follows that turn. It fails as `task
+prompt` does when the turn fails before taking the text.
+
+`task watch <id>` follows a task's turn without sending anything: it prints the turn's events from its start (its
+`turn_started`, among the newest 200 events) as `task prompt` does, `type[/subtype]` on stderr, until the task is no
+longer `running`, `waiting`, `moving` or `receiving`. It then exits 0 and prints the result's text on stdout when the
+turn's last `result` is a success, or exits 1 with how the turn ended (`the turn ended with <subtype>`, `the turn
+failed: …`, `the turn was interrupted`, a token's notice, or `the turn ended with no result`). On an idle task it
+prints the last turn and how it ended at once, and on a task with none, `<id> has run no turn`. While the task waits
+for an approval it says `waiting for an approval` on stderr: answer it in the dashboard. With `--json`, each event is
+a line of JSON on stdout instead (the SDK's message or meddle's event, with its `seq`), and no result text is printed
+apart from the `result` event's. So a script starts a task and waits for it with:
+
+```sh
+id=$(meddle task new "Fix the flaky test" --project myproject | cut -d' ' -f2)
+meddle task watch "$id" --json > turn.jsonl
+```
 
 In the dashboard's composer, Enter sends and Shift+Enter makes a new line (on a touch screen Enter makes one, and the
 button sends). Ctrl+Enter (or Cmd+Enter) sends now, as in Claude Code: every message the running turn has not taken
@@ -480,6 +501,9 @@ document (`send_now` on an interrupt), which the Claude Code meddle pins takes.
 others: `ID`, `STATE`, `NODE`, `HOST`, `PROJECTS` (comma-separated, `-` for none) and `TITLE`; nothing when there are
 none. It reads each online member's tasks over the pool, as the dashboard does; an offline member's are not listed,
 and a line on stderr says how many it had when last heard of (or that a member online did not answer within 10 s).
+`task list --json` prints the same tasks as one JSON array (`[]` for none): each `{"id", "state", "node", "host",
+"projects", "title"}`, `node` the full node id, `host` null when the node has not sent its hostname, and `projects`
+each `{"id", "name"}`.
 
 Each node keeps its own repo of every project, its service repo, where the project's tasks are jj workspaces; you
 never work in it. You work in checkouts: your folder after `project add`, or one `checkout` clones, on any machine of

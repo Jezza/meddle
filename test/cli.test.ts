@@ -507,6 +507,7 @@ test("task list prints every task of the pool, this node's first, archived ones 
     await peerReady(A, B);
     const empty = await meddle(["task", "list"], env);
     expect(empty).toMatchObject({ code: 0, stdout: "", stderr: "" });
+    expect(await meddle(["task", "list", "--json"], env)).toMatchObject({ code: 0, stdout: "[]\n", stderr: "" });
 
     const first = await createTask(A, { title: "first on A", projectIds: [A.project.id] });
     const loose = await createTask(A, { title: "no project", projectIds: [] });
@@ -525,6 +526,16 @@ test("task list prints every task of the pool, this node's first, archived ones 
       [onB.id, "idle", sb, A.store.row(B.id)!.hostname, "a", "on B"],
     ]);
     expect(out.stdout).not.toContain("\x1b[");
+
+    // --json: the same tasks as one JSON array, each node by its full id, each project by its id and name.
+    const json = await meddle(["task", "list", "--json"], env);
+    expect(json.stderr).toBe("");
+    expect(json.code).toBe(0);
+    expect(JSON.parse(json.stdout)).toEqual([
+      { id: first.id, state: "idle", node: A.id, host: A.store.row(A.id)!.hostname, projects: [{ id: A.project.id, name: "a" }], title: "first on A" },
+      { id: loose.id, state: "archived", node: A.id, host: A.store.row(A.id)!.hostname, projects: [], title: "no project" },
+      { id: onB.id, state: "idle", node: B.id, host: A.store.row(B.id)!.hostname, projects: [{ id: B.project.id, name: "a" }], title: "on B" },
+    ]);
 
     // A task is named by a unique prefix, and acted on at the node holding it, from this one: even when this node
     // keeps a row of it from before it moved away, `delete` goes to where it lives (and an idle task is refused).

@@ -194,6 +194,80 @@ test("task prompt to a busy task waits for the turn that takes its text, not the
   }
 }, 60_000);
 
+test("task watch follows the running turn to its end and prints its result; on an idle task, how its last turn ended", async () => {
+  const { dir, env } = await home();
+  await writeFile(`${dir}/token`, "tok\n");
+  expect((await meddle(["token", "set", "--file", `${dir}/token`], env)).code).toBe(0);
+  const node = await startServe({ ...env, MEDDLE_PORT: "0", MEDDLE_FIXTURE_RESULTS_MS: "3000" });
+  const client = { ...env, MEDDLE_PORT: String(node.port) };
+  try {
+    const projectId = (await meddle(["project", "add", `${dir}/repo`], client)).stdout.trim();
+
+    // A task with no turn yet has nothing to watch.
+    const blank = taskIdOf(await meddle(["task", "new", "--title", "t", "--project", projectId], client));
+    expect(await meddle(["task", "watch", blank], client)).toEqual({ stdout: "", stderr: `meddle: ${blank} has run no turn\n`, code: 1 });
+
+    // `task new` returns once the turn has started; watch replays the turn from its start and follows it to its end.
+    const taskId = taskIdOf(await meddle(["task", "new", "Reply with the single word ok.", "--title", "t", "--project", projectId], client));
+    const started = Date.now();
+    const watched = await meddle(["task", "watch", taskId], client);
+    expect(Date.now() - started).toBeGreaterThan(1_000);
+    expect(watched.code).toBe(0);
+    expect(watched.stdout).toBe("ok\n");
+    const types = watched.stderr.trim().split("\n");
+    expect(types[0]).toBe("meddle/turn_started");
+    expect(types).toContain("system/init");
+    expect(types.at(-1)).toBe("result/success");
+
+    // Idle now: watch prints the last turn at once, and --json prints each of its events as a line of JSON.
+    const json = await meddle(["task", "watch", "--json", taskId], client);
+    expect(json.code).toBe(0);
+    expect(json.stderr).toBe("");
+    const events = json.stdout.trim().split("\n").map((line) => JSON.parse(line) as { seq: number; type: string; subtype?: string; result?: string });
+    expect(events[0]).toMatchObject({ type: "meddle", subtype: "turn_started" });
+    expect(events.at(-1)).toMatchObject({ type: "result", subtype: "success", result: "ok" });
+    expect(events.map((e) => e.seq)).toEqual([...events.map((e) => e.seq)].sort((a, b) => a - b));
+  } finally {
+    await node.stop();
+  }
+}, 60_000);
+
+test("task prompt --no-wait returns once the turn that takes its text has it, which task watch then follows", async () => {
+  const { dir, env } = await home();
+  await writeFile(`${dir}/token`, "tok\n");
+  expect((await meddle(["token", "set", "--file", `${dir}/token`], env)).code).toBe(0);
+  // every turn takes 3 s to its result; hello's Claude Code never takes a steer, so a second text runs next
+  const node = await startServe({ ...env, MEDDLE_PORT: "0", MEDDLE_FIXTURE_RESULTS_MS: "3000" });
+  const client = { ...env, MEDDLE_PORT: String(node.port) };
+  try {
+    const projectId = (await meddle(["project", "add", `${dir}/repo`], client)).stdout.trim();
+    const taskId = taskIdOf(await meddle(["task", "new", "--title", "t", "--project", projectId], client));
+    const state = async () => (JSON.parse((await meddle(["task", "list", "--json"], client)).stdout) as { state: string }[])[0]!.state;
+
+    // An idle task: the text starts a turn, and the command returns while it runs.
+    const first = await meddle(["task", "prompt", "--no-wait", taskId, "first"], client);
+    expect(first).toMatchObject({ code: 0, stdout: "" });
+    expect(first.stderr).toEndWith("user\n");
+    expect(first.stderr).not.toContain("result/");
+    expect(await state()).toBe("running");
+
+    // A busy task: the text waits for the next turn, and the command returns once that turn has taken it.
+    const second = await meddle(["task", "prompt", taskId, "second", "--no-wait"], client);
+    expect(second.code).toBe(0);
+    expect(second.stderr).toContain("result/success\n");
+    expect(second.stderr).toEndWith("user\n");
+    expect(await state()).toBe("running");
+
+    const watched = await meddle(["task", "watch", "--json", taskId], client);
+    expect(watched.code).toBe(0);
+    const events = watched.stdout.trim().split("\n").map((line) => JSON.parse(line) as { type: string; subtype?: string; message?: { content?: unknown } });
+    expect(events.find((e) => e.type === "user")?.message?.content).toBe("second");
+    expect(events.at(-1)).toMatchObject({ type: "result", subtype: "success" });
+  } finally {
+    await node.stop();
+  }
+}, 60_000);
+
 test("task prompt fails fast when the turn fails", async () => {
   const { dir, env } = await home();
   await writeFile(`${dir}/token`, "tok\n");
@@ -209,6 +283,11 @@ test("task prompt fails fast when the turn fails", async () => {
     const prompted = await meddle(["task", "prompt", taskId, "hi"], client);
     expect(prompted.code).toBe(1);
     expect(prompted.stderr).toMatch(/meddle\/turn_failed\nmeddle: the turn failed: ReferenceError: Claude Code native binary not found at \S+\/no-such-claude\. .*\n$/);
+    // watch says the same of the idle task's last turn
+    const watched = await meddle(["task", "watch", taskId], client);
+    expect(watched.code).toBe(1);
+    expect(watched.stdout).toBe("");
+    expect(watched.stderr).toMatch(/meddle\/turn_failed\nmeddle: the turn failed: ReferenceError: Claude Code native binary not found at \S+\/no-such-claude\. .*\n$/);
 
     // no usable token: the turn fails before Claude Code starts, and still logs why
     await rm(`${dir}/d/secrets/tokens`, { recursive: true });
@@ -232,6 +311,9 @@ test("task prompt fails when the turn's result is an error", async () => {
     const prompted = await meddle(["task", "prompt", taskId, "hi"], client);
     expect(prompted.code).toBe(1);
     expect(prompted.stderr).toEndWith("result/error_max_turns\nmeddle: the turn ended with error_max_turns\n");
+    const watched = await meddle(["task", "watch", taskId], client);
+    expect(watched.code).toBe(1);
+    expect(watched.stderr).toEndWith("result/error_max_turns\nmeddle: the turn ended with error_max_turns\n");
   } finally {
     await node.stop();
   }
