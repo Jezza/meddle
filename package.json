@@ -7,6 +7,7 @@
     "typecheck": "tsc --noEmit -p .",
     "serve": "bun run src/cli.ts serve",
     "build": "bun run scripts/build.ts",
+    "icons": "bun run scripts/icons.ts",
     "install:service": "bun run src/cli.ts service install"
   },
   "dependencies": {
@@ -26,6 +27,7 @@
     "zod": "4.6.7"
   },
   "devDependencies": {
+    "@resvg/resvg-js": "2.6.2",
     "@types/bun": "1.4.4",
     "typescript": "5.8.3"
   }

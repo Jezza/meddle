@@ -12,6 +12,7 @@ import type { PoolRuntime } from "../pool/runtime";
 import { DASHBOARD_PRINCIPAL, bridgeSocket } from "./tunnel";
 import { BunSocketShim, ShimServer } from "./ws-shim";
 import { embedded } from "../embedded";
+import { ASSETS } from "./assets";
 
 const UI_DIR = join(import.meta.dir, "ui");
 const PREBUILT = join(import.meta.dir, "../../dist/ui/main.js");
@@ -38,9 +39,10 @@ export type Dashboard = { url: string; stop(): Promise<void> };
 
 /**
  * Serves the dashboard on `127.0.0.1:<cfg.port>` (`0` picks a free port), and to a proxy on `cfg.dashboardOrigin` when
- * set, with `host`'s objects on `/ws`, and with `pool`, each online member's objects on `/ws/node/<nodeId>` (this
- * node's own id is `/ws`). With `blobs`, files are taken into its store on `PUT /blobs` and given out on
- * `GET /blobs/<hash>`, fetched from the pool first if this node lacks one; without it there is no `/blobs`.
+ * set: its page, its script and `ASSETS` (what installs it as an app), with `host`'s objects on `/ws`, and with `pool`,
+ * each online member's objects on `/ws/node/<nodeId>` (this node's own id is `/ws`). With `blobs`, files are taken into
+ * its store on `PUT /blobs` and given out on `GET /blobs/<hash>`, fetched from the pool first if this node lacks one;
+ * without it there is no `/blobs`.
  */
 export async function startDashboard(
   cfg: Pick<NodeConfig, "port"> & Partial<Pick<NodeConfig, "dashboardOrigin">>,
@@ -66,6 +68,11 @@ export async function startDashboard(
       }
       if (pathname === "/main.js") {
         return new Response(script, { headers: { "content-type": "text/javascript; charset=utf-8" } });
+      }
+      const name = pathname.slice(1);
+      if (Object.hasOwn(ASSETS, name)) {
+        const file = Bun.file(embedded()?.assets[name] ?? join(UI_DIR, name));
+        return new Response(file, { headers: { "content-type": ASSETS[name]! } });
       }
       if (blobs !== undefined && (pathname === "/blobs" || BLOB.test(pathname))) {
         return guarded(blobRoute(request, pathname, searchParams, blobs));

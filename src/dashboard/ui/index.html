@@ -5,6 +5,12 @@
 <!-- A phone's keyboard shrinks the page, so the composer sits on it; by default it covers the page, panned up to the field. -->
 <meta name="viewport" content="width=device-width, initial-scale=1, interactive-widget=resizes-content">
 <title>meddle</title>
+<!-- The proxy in front sits behind a login; fetched without it, the manifest fails and Install becomes a shortcut. -->
+<link rel="manifest" href="/manifest.webmanifest" crossorigin="use-credentials">
+<link rel="icon" href="/icon-192.png" type="image/png" sizes="192x192">
+<link rel="icon" href="/favicon.svg" type="image/svg+xml">
+<meta name="theme-color" content="#ffffff" media="(prefers-color-scheme: light)">
+<meta name="theme-color" content="#18191d" media="(prefers-color-scheme: dark)">
 <style>
   :root {
     --bg: #ffffff; --side: #f6f6f8; --raised: #ffffff; --hover: #ececf0; --sel: #e4e5eb; --line: #e2e2e7; --line-strong: #cfd0d6;

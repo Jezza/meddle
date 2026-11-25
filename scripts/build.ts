@@ -12,6 +12,7 @@
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import type { ClaudePin } from "../src/claude-code";
+import { ASSETS } from "../src/dashboard/assets";
 import { buildMark, hashFile } from "../src/update/build";
 import { claudePackage } from "./claude-package";
 
@@ -91,6 +92,7 @@ if (!ui.success) {
 
 mkdirSync(join(root, "dist/build"), { recursive: true });
 const q = JSON.stringify;
+const assetNames = Object.keys(ASSETS);
 for (const plan of plans) {
   const { pin } = plan;
   const outfile = all ? `dist/meddle-${pin.platform}` : "dist/meddle";
@@ -102,10 +104,11 @@ ${embedClaude ? `import claude from ${q(plan.file)} with { type: "file" };` : "c
 import html from ${q(join(root, "src/dashboard/ui/index.html"))} with { type: "text" };
 import script from ${q(join(root, "dist/ui/main.js"))} with { type: "text" };
 import unit from ${q(join(root, "install/meddle.service"))} with { type: "text" };
+${assetNames.map((name, i) => `import asset${i} from ${q(join(root, "src/dashboard/ui", name))} with { type: "file" };`).join("\n")}
 
 // The build's mark, as plain text in the binary: \`meddle update\` reads it from the file without running it.
 const build = ${q(buildMark({ buildId: id, platform: pin.platform }))};
-embed({ claude, claudeCode: ${q(pin)}, html, script, unit, build });
+embed({ claude, claudeCode: ${q(pin)}, html, script, unit, build, assets: { ${assetNames.map((name, i) => `${q(name)}: asset${i}`).join(", ")} } });
 await import(${q(join(root, "src/cli.ts"))});
 `);
 

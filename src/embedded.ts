@@ -14,6 +14,8 @@ export type Embedded = {
   /** The dashboard's `index.html` and its bundled script. */
   html: string;
   script: string;
+  /** The dashboard's static files (`ASSETS`) by name, each a path in the binary's virtual filesystem. */
+  assets: Record<string, string>;
   /** `install/meddle.service`. */
   unit: string;
   /**
