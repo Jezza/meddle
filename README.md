@@ -1393,9 +1393,8 @@ controls every node of the pool, so serve it over HTTPS only and behind authenti
 dashboard needs no task root, and then hosts no tasks.
 
 Over HTTPS, a phone's browser can install the dashboard as an app (Firefox for Android: menu, Install), with its own
-icon and window; over plain HTTP it only adds a shortcut. If the installed app's icon comes out blank behind an
-authenticating proxy (the browser's icon loader may not send the login), let the proxy pass `/icon-192.png` and
-`/icon-512.png` without it: they hold nothing private.
+icon and window; over plain HTTP it only adds a shortcut. The manifest holds its icons as data URLs, so a browser
+whose icon loader skips the proxy's login still gets them.
 
 The dashboard of any node shows the whole pool. Its sidebar lists the pool's projects, each with the tasks that work
 in it alone and a New task row; then Tasks, the tasks with no project or several (each marked with how many); then

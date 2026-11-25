@@ -18,6 +18,11 @@ beforeAll(async () => {
 });
 afterAll(() => dashboard.stop());
 
+/** The PNG `name` in `ui/` as a data URL. */
+async function png(name: string): Promise<string> {
+  return `data:image/png;base64,${Buffer.from(await Bun.file(join(UI, name)).arrayBuffer()).toString("base64")}`;
+}
+
 function get(path: string, headers: Record<string, string> = { host }): Promise<Response> {
   return fetch(new URL(path, url), { headers });
 }
@@ -50,9 +55,9 @@ test("the manifest comes through the proxy as a browser fetches it", async () =>
       background_color: "#18191d",
       theme_color: "#18191d",
       icons: [
-        { src: "/icon-192.png", sizes: "192x192", type: "image/png", purpose: "any" },
-        { src: "/icon-512.png", sizes: "512x512", type: "image/png", purpose: "any" },
-        { src: "/icon-512.png", sizes: "512x512", type: "image/png", purpose: "maskable" },
+        { src: await png("icon-192.png"), sizes: "192x192", type: "image/png", purpose: "any" },
+        { src: await png("icon-512.png"), sizes: "512x512", type: "image/png", purpose: "any" },
+        { src: await png("icon-512.png"), sizes: "512x512", type: "image/png", purpose: "maskable" },
       ],
     });
   }
@@ -74,9 +79,10 @@ test("each file is served with its type", async () => {
   }
 });
 
-test("every icon the manifest names is served", async () => {
+// Behind a proxy's login, a phone's icon loader may fetch without it and fall back to a letter; a data URL needs no fetch.
+test("the manifest holds its icons, so installing fetches nothing more", async () => {
   const { icons } = (await (await get("/manifest.webmanifest")).json()) as { icons: { src: string }[] };
-  for (const { src } of icons) expect((await get(src)).status).toBe(200);
+  for (const { src } of icons) expect(src).toStartWith("data:image/png;base64,");
 });
 
 test("nothing beside the five is read", async () => {
