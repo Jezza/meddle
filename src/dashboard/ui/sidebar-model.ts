@@ -116,6 +116,11 @@ export function moveChoices<N extends MoveCandidate & { hostname: string }>(node
   return [...choices.filter((c) => c.reason === null), ...choices.filter((c) => c.reason !== null)];
 }
 
+/** The pool's members as the sidebar lists them: this node first, then the rest in roster order. */
+export function orderedMembers<T extends { nodeId: string; status: string }>(nodes: readonly T[], selfId: string): T[] {
+  return nodes.filter((n) => n.status === "member").sort((a, b) => Number(b.nodeId === selfId) - Number(a.nodeId === selfId));
+}
+
 /** A pool member as the sidebar's Nodes footer sums it up. */
 export type NodeLine = {
   nodeId: string;

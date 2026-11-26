@@ -16,6 +16,7 @@ import { homeTask } from "./sidebar-model";
 import { type NodeRef, type PoolIndex, usePoolIndex } from "./sources";
 import { TaskView } from "./Task";
 import { TrainPage } from "./Train";
+import { LinksPage } from "./Links";
 import { Blind, UpdateBar, useBuildReload, useUpdate } from "./Update";
 import { buildAlerts, type UpdateView } from "./update-model";
 import { guardDrops } from "./attach-model";
@@ -121,6 +122,7 @@ function Body({ hosts, pool, node, index, view, open, update }: {
     case "add-project": return <AddProject node={node} />;
     case "node": return <NodePage key={view.nodeId} hosts={hosts} pool={pool} index={index} nodeId={view.nodeId} update={update} />;
     case "train": return <TrainPage key={view.projectId} hosts={hosts} pool={pool} index={index} projectId={view.projectId} highlight={view.task} />;
+    case "links": return <LinksPage pool={pool} />;
     case "settings": return <Settings pool={pool} node={node} />;
   }
 }

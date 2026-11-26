@@ -122,6 +122,12 @@ function wanted(rows: Rows): Map<string, Set<string>> {
   return want;
 }
 
+/** An error's message on one line, cut short (git's stderr can run long). */
+function messageOf(err: unknown): string {
+  const text = (err instanceof Error ? err.message : String(err)).replace(/\s+/g, " ").trim();
+  return text.length > 300 ? `${text.slice(0, 300)}…` : text;
+}
+
 /** The fetches in flight, by repo and commit: two passes that want the same commit share one fetch. */
 const inflight = new Map<string, Promise<boolean>>();
 
@@ -146,13 +152,17 @@ function within<T>(work: Promise<T>, deadline: number, fallback: () => T): Promi
 /**
  * Fetches `commit` into `repo` as `refs/meddle/fetched/<commit>`, from repo `remote` of the first of `sources` that has it, each fetch
  * limited to the time left before `deadline`. False when none gave it (or the time ran out). A caller that joins a
- * fetch already in flight waits for it only until its own `deadline`.
+ * fetch already in flight waits for it only until its own `deadline`. `onError` hears why each source did not give it
+ * (and that there was none), from a fetch this call started.
  */
-export function fetchCommit(deps: ReplicaDeps, repo: string, remote: Repo, commit: string, sources: string[], deadline: number): Promise<boolean> {
+export function fetchCommit(
+  deps: ReplicaDeps, repo: string, remote: Repo, commit: string, sources: string[], deadline: number, onError?: (err: unknown) => void,
+): Promise<boolean> {
   const key = `${repo}\0${commit}`;
   const running = inflight.get(key);
   if (running !== undefined) return within(running, deadline, () => false);
   const work = (async () => {
+    if (sources.length === 0) onError?.(new Error(`no online member to fetch ${commit.slice(0, 12)} from`));
     for (const peer of sources) {
       const left = deadline - Date.now();
       if (left <= 0) return false;
@@ -162,8 +172,9 @@ export function fetchCommit(deps: ReplicaDeps, repo: string, remote: Repo, commi
           repo, deps.cfg, { timeoutMs: Math.min(networkMs(deps.cfg), left) },
         );
         return true;
-      } catch {
+      } catch (err) {
         // This member doesn't have it (or can't be reached): the next one.
+        onError?.(new Error(`fetching ${commit.slice(0, 12)} from ${shortId(peer)}: ${messageOf(err)}`));
       }
     }
     return false;
@@ -180,10 +191,27 @@ export function sourcesFor(deps: ReplicaDeps, writers: Set<string>): string[] {
   return [...[...writers].filter(usable), ...rest.filter(usable)];
 }
 
-/** Fetches every commit the rows name that the repo lacks, while `deadline` allows; returns the ones it got. */
-async function fetchMissing(deps: ReplicaDeps, project: Project, deadline: number): Promise<string[]> {
+/** A task's line, by its task and name: the one a caller waits for (`awaitLine`), whose commits go first. */
+export type LineKey = { task: string; name: string };
+
+/** What `applyProject` and `catchUp` may be told: the line waited for, and who hears what went wrong on the way. */
+export type ApplyOptions = { line?: LineKey; onError?(err: unknown): void };
+
+/**
+ * Fetches every commit the rows name that the repo lacks, while `deadline` allows; returns the ones it got. The commit
+ * of `options.line`'s row and its base go first, so that the line waited for does not wait on the rest.
+ */
+async function fetchMissing(deps: ReplicaDeps, project: Project, deadline: number, options: ApplyOptions = {}): Promise<string[]> {
   const repo = project.replica;
-  const want = wanted(rowsOf(deps, project.id));
+  const rows = rowsOf(deps, project.id);
+  let want = wanted(rows);
+  const line = options.line;
+  const own = line === undefined ? undefined : rows.lines.find((l) => l.task === line.task && l.name === line.name);
+  if (own?.commit != null) {
+    const first = new Set([own.commit, ...own.base]);
+    // A stable sort: the line's commit, then its base, then the rest as they were.
+    want = new Map([...want].sort(([a], [b]) => Number(first.has(b)) - Number(first.has(a))));
+  }
   const have = await present(deps.cfg, repo, want.keys());
   const fetched: string[] = [];
   for (const [commit, writers] of want) {
@@ -191,7 +219,9 @@ async function fetchMissing(deps: ReplicaDeps, project: Project, deadline: numbe
     // An earlier fetch may have brought it along (a base below its line).
     if ((await present(deps.cfg, repo, [commit])).has(commit)) continue;
     if (Date.now() >= deadline) break;
-    if (await fetchCommit(deps, repo, { kind: "project", id: project.id }, commit, sourcesFor(deps, writers), deadline)) fetched.push(commit);
+    if (await fetchCommit(deps, repo, { kind: "project", id: project.id }, commit, sourcesFor(deps, writers), deadline, options.onError)) {
+      fetched.push(commit);
+    }
   }
   return fetched;
 }
@@ -417,14 +447,17 @@ async function dropFetched(deps: ReplicaDeps, repo: string, commits: string[]): 
  * view. Each missing commit a row names (a waiting branch row's included) is fetched by id, from the row's writer
  * first, then from each online member; with `budgetMs`, fetching stops once that much time has gone. A waiting branch
  * row whose commit is here is then admitted. `pending` are the commits the rows name that the repo still lacks: their
- * refs (and the rows waiting for them) wait, as they were, for a later pass.
+ * refs (and the rows waiting for them) wait, as they were, for a later pass. With `options.line`, that line's commit
+ * and base are fetched before any other; `options.onError` hears each fetch that failed.
  */
-export async function applyProject(deps: ReplicaDeps, projectId: string, budgetMs?: number): Promise<{ pending: string[] }> {
+export async function applyProject(
+  deps: ReplicaDeps, projectId: string, budgetMs?: number, options: ApplyOptions = {},
+): Promise<{ pending: string[] }> {
   const deadline = budgetMs === undefined ? Infinity : Date.now() + budgetMs;
   const project = await serviceRepo(deps, projectId, deadline);
   // Outside the repo's lock (it touches only git's objects and `refs/meddle/fetched/`): a slow member must never hold
   // the lock past catchUp's budget.
-  const fetched = await fetchMissing(deps, project, deadline);
+  const fetched = await fetchMissing(deps, project, deadline, options);
   return serialised(repoKey(project.replica), async () => {
     try {
       return { pending: await applyRows(deps, project) };
@@ -438,9 +471,10 @@ export async function applyProject(deps: ReplicaDeps, projectId: string, budgetM
  * Catches this node up on project `projectId`: asks every online member for its rows of it (`PeerObject.rowsOf`) at
  * once, merges what returns within `budgetMs`, then applies the project with the time left. Never waits past the
  * budget for a slow peer, a fetch in flight or making the service repo (setting the refs from what it has takes what
- * it takes); rejects `no service repo of project <shortId> in time` when that could not be made within it.
+ * it takes); rejects `no service repo of project <shortId> in time` when that could not be made within it. A peer that
+ * could not be asked, or did not answer, is passed over; `options.onError` hears why. `options` go on to `applyProject`.
  */
-export async function catchUp(deps: ReplicaDeps, projectId: string, budgetMs = CATCH_UP_MS): Promise<void> {
+export async function catchUp(deps: ReplicaDeps, projectId: string, budgetMs = CATCH_UP_MS, options: ApplyOptions = {}): Promise<void> {
   const { pool } = deps;
   const deadline = Date.now() + budgetMs;
   const peers = pool.store.members().map((m) => m.nodeId).filter((id) => id !== pool.identity.id && pool.net.isOnline(id));
@@ -455,7 +489,7 @@ export async function catchUp(deps: ReplicaDeps, projectId: string, budgetMs = C
     } finally {
       ref.release();
     }
-  });
+  }).map((ask) => ask.catch((err: unknown) => options.onError?.(err)));
   let timer: ReturnType<typeof setTimeout> | undefined;
   const out = new Promise<void>((resolve) => { timer = setTimeout(resolve, Math.max(0, deadline - Date.now())); });
   try {
@@ -463,7 +497,7 @@ export async function catchUp(deps: ReplicaDeps, projectId: string, budgetMs = C
   } finally {
     clearTimeout(timer);
   }
-  await applyProject(deps, projectId, Math.max(0, deadline - Date.now()));
+  await applyProject(deps, projectId, Math.max(0, deadline - Date.now()), options);
 }
 
 /**

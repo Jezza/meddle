@@ -780,6 +780,14 @@ export const WireAddrSchema = Type.Object({ id: Type.String(), relay: Nullable(T
  * `attachments` and `mergeStarts` are optional: an older meddle sends none of them, and they read as 0, 0, [], false
  * and false (`withSummaryDefaults`).
  */
+/** A node's link with one peer (`PeerLink`). */
+export const PeerLinkSchema = Type.Object({
+  relay: Type.Boolean(),
+  rttMs: Nullable(Type.Number()),
+  behindSince: Nullable(Type.String()),
+  closed: Nullable(Type.String()),
+});
+
 export const NodeSummarySchema = Type.Object({
   hostname: Type.String(),
   version: Type.String(),
@@ -798,6 +806,8 @@ export const NodeSummarySchema = Type.Object({
   mergeStarts: Type.Optional(Type.Boolean()),
   /** Whether the node takes Accept & continue (`accept`'s `continue`): an older one would drop it and archive the task. */
   acceptContinue: Type.Optional(Type.Boolean()),
+  /** Its link with each peer it is connected to, by node id. */
+  links: Type.Optional(Type.Record(Type.String(), PeerLinkSchema)),
 });
 
 /** One node of the pool's roster (`RosterRow`). */
@@ -896,6 +906,8 @@ export const PoolNodeSchema = Type.Object({
   attachments: Type.Boolean(),
   /** Whether the node takes Accept & continue (false for a node of an older meddle). */
   acceptContinue: Type.Boolean(),
+  /** Its link with each peer it is connected to, by node id, as it last reported them ({} for a node of an older meddle). */
+  links: Type.Record(Type.String(), PeerLinkSchema),
   lastSeenAt: Nullable(Type.String()),
   /**
    * Not heard of (no connection, no member reporting one, no lighthouse listing) for longer than the pool's

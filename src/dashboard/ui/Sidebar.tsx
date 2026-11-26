@@ -8,7 +8,7 @@ import { type Anchor, BuildAlerts, deleteTask, MenuItem, MoveMenu, nodeDot, type
 import { Glyph } from "./icons";
 import { projectChoices } from "./pool-model";
 import { hashOf, type View } from "./routes";
-import { groupTasks, nodeLineText, restoreBlocked, waitsOnYou } from "./sidebar-model";
+import { groupTasks, nodeLineText, orderedMembers, restoreBlocked, waitsOnYou } from "./sidebar-model";
 import { type ListedTask, type PoolIndex, queueable } from "./sources";
 import { trainOffer } from "./train-model";
 
@@ -29,7 +29,8 @@ export function Sidebar({ pool, index, view, selfId, onHide, onNavigate }: {
     <TaskRow key={`${t.nodeId}/${t.id}`} task={t} nodes={nodes} nameOf={nameOf} indent={indent}
       selected={view.name === "task" && view.id === t.id} onNavigate={onNavigate} />
   );
-  const ordered = [...nodes.filter((n) => n.status === "member")].sort((a, b) => Number(b.nodeId === selfId) - Number(a.nodeId === selfId));
+  const ordered = orderedMembers(nodes, selfId);
+  const selfLinks = nodes.find((n) => n.nodeId === selfId)?.links ?? {};
   return (
     <nav class="sidebar" onClick={(e) => { if ((e.target as HTMLElement).closest("a") !== null) onNavigate(); }}>
       <div class="side-top">
@@ -77,23 +78,28 @@ export function Sidebar({ pool, index, view, selfId, onHide, onNavigate }: {
       <div class="side-foot">
         <div class="side-head">
           <span>Nodes</span>
-          {mixedVersions && <span class="flag" title="The pool's members run different meddle or Claude Code versions">⚠ versions differ</span>}
+          <span class="row">
+            {mixedVersions && <span class="flag" title="The pool's members run different meddle or Claude Code versions">⚠ versions differ</span>}
+            <a class={`train-mark links-mark${view.name === "links" ? " sel" : ""}`} href={hashOf({ name: "links" })}><Glyph name="agent" />Links</a>
+          </span>
         </div>
         {ordered.map((n) => (
           <NodeRow key={n.nodeId} row={n} index={index} selected={view.name === "node" && view.nodeId === n.nodeId} self={n.nodeId === selfId}
-            alert={alerts.get(n.nodeId) ?? null} />
+            alert={alerts.get(n.nodeId) ?? null} relay={selfLinks[n.nodeId]?.relay === true} />
         ))}
       </div>
     </nav>
   );
 }
 
-function NodeRow({ row, index, selected, self, alert }: { row: PoolNode; index: PoolIndex; selected: boolean; self: boolean; alert: string | null }) {
+function NodeRow({ row, index, selected, self, alert, relay }: {
+  row: PoolNode; index: PoolIndex; selected: boolean; self: boolean; alert: string | null; relay: boolean;
+}) {
   const ref = index.nodes.get(row.nodeId);
   return (
     <a class={`node-row${selected ? " sel" : ""}`} href={hashOf({ name: "node", nodeId: row.nodeId })}
       title={`${row.nodeId}${self ? " (this node)" : ""}${alert === null ? "" : `\n${alert}`}`}>
-      <span class={nodeDot(row, alert)} />
+      <span class={nodeDot(row, alert, relay)} />
       <span class={row.online ? "" : "muted"}>{row.hostname}</span>
       {ref === undefined ? <span class="meta">{nodeLineText(row, null, Date.now())}</span> : <NodeLoad row={row} node={ref} />}
     </a>

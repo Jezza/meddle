@@ -1,6 +1,6 @@
 import {
   Endpoint, EndpointAddr, LogLevel, presetMinimal, presetN0, setLogLevel,
-  type BiStream, type Connection, type Incoming,
+  type BiStream, type Connection, type Incoming, type PathSnapshot,
 } from "@number0/iroh";
 import type { NodeConfig } from "../config";
 import { ALPN_POOL, StreamReader, parseHeader, writeLine, type StreamHeader } from "./frames";
@@ -40,6 +40,15 @@ export function fromEndpoint(endpoint: Endpoint): WireAddr {
 export async function remoteAddrOf(endpoint: Endpoint, id: string): Promise<WireAddr | null> {
   const addr = await endpoint.remoteAddr(endpointIdOf(id));
   return addr === null ? null : { id, relay: addr.relayUrl(), direct: addr.directAddresses() };
+}
+
+/** The path a connection takes: through a relay or direct, and its round trip as QUIC measures it (null: not yet). */
+export type LinkPath = { relay: boolean; rttMs: number | null };
+
+/** The path of `paths` the connection uses, null when none is chosen yet. */
+export function selectedPath(paths: readonly PathSnapshot[]): LinkPath | null {
+  const path = paths.find((p) => p.isSelected);
+  return path === undefined ? null : { relay: path.isRelay, rttMs: path.rttMs };
 }
 
 export type PeerStream = {
@@ -307,6 +316,18 @@ export class PoolNet {
   linkOf(peerId: string): { session: string; dialer: string } | null {
     const link = this.links.get(peerId);
     return link === undefined ? null : { session: link.session, dialer: link.dialer };
+  }
+
+  /** The path the connection with the peer takes now (`selectedPath`), null with no connection or no path chosen yet. */
+  pathOf(peerId: string): LinkPath | null {
+    const link = this.links.get(peerId);
+    if (link === undefined) return null;
+    try {
+      return selectedPath(link.conn.paths());
+    } catch {
+      // The connection is closing under the read: the net hears of it on its own.
+      return null;
+    }
   }
 
   online(): string[] {

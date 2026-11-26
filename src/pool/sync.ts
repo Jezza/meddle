@@ -42,12 +42,24 @@ export type SyncDeps = {
    * 1000 (doubling to 30 s).
    */
   holdRetryMs?: number;
+  /**
+   * How long a held peer's PoolObject may deliver nothing (its roster changes with each of its self refreshes) while the
+   * net has the peer online, before the view is dropped and the peer held again; default 180000.
+   */
+  staleMs?: number;
+  /** How long a peer online may deliver nothing before its link reads as behind (`linkState`); default 60000. */
+  behindMs?: number;
 };
 
 /** The peer's PoolObject as held over its link; `host` is this node's client host for that link. */
 type PeerView = {
   host: Host | null;
   abort: AbortController;
+  /** Whether the peer's PoolObject is held (its subscriptions are up). */
+  held: boolean;
+  /** When the view was made, and when the peer's PoolObject last delivered anything (`Date.now()`). */
+  startedAt: number;
+  heardAt: number;
   /** The ids of the tokens the peer's rows list as not removed, from its latest `tokens` state. */
   tokenIds: Set<string>;
   /** Asks the peer for a token's value (aborted with the view); set once its PoolObject is held. */
@@ -106,6 +118,20 @@ async function settlesWithin(promise: Promise<unknown>, ms: number): Promise<boo
 /** The longest wait between attempts to hold an online peer's PoolObject, or its RemovedProjectsObject. */
 const HOLD_RETRY_MAX_MS = 30_000;
 
+/** `staleMs` unless told otherwise: a healthy peer's roster changes every 15 s. */
+const STALE_MS = 180_000;
+
+/** `behindMs` unless told otherwise: four of a healthy peer's self refreshes missed. */
+const BEHIND_MS = 60_000;
+
+/** `ms` as `1h 2m`, `3m 4s` or `5s`. */
+function durationOf(ms: number): string {
+  const s = Math.max(0, Math.round(ms / 1000));
+  if (s < 60) return `${s}s`;
+  if (s < 3600) return `${Math.floor(s / 60)}m ${s % 60}s`;
+  return `${Math.floor(s / 3600)}h ${Math.floor((s % 3600) / 60)}m`;
+}
+
 /** How many dropped token ids are logged at most, so that a peer sending junk cannot fill the log. */
 const MAX_LOGGED_REJECTIONS = 100;
 
@@ -126,6 +152,12 @@ export class PoolSync {
   private readonly rejectedLogged = new Set<string>();
   /** Per peer whose hold failed: the next wait before trying again, and the timer of the try pending. */
   private readonly holdRetry = new Map<string, { waitMs: number; timer: ReturnType<typeof setTimeout> | null }>();
+  /** Per peer: why its chord link last closed under a view this node held, until held again. */
+  private readonly closes = new Map<string, string>();
+  /** Per peer online: when its PoolObject last delivered anything (`Date.now()`), across its views; from its first hold. */
+  private readonly heard = new Map<string, number>();
+  /** Callers of `awaitView`, woken whenever a view gets its client host. */
+  private readonly waiters = new Set<() => void>();
   private timer: ReturnType<typeof setInterval> | undefined;
   private unsubscribe: (() => void) | undefined;
   private started = false;
@@ -142,6 +174,7 @@ export class PoolSync {
       else {
         // Back online later, it is held at once, and a failure then backs off from the start.
         this.cancelRetry(id, true);
+        this.heard.delete(id);
         void this.drop(id);
       }
     });
@@ -157,6 +190,7 @@ export class PoolSync {
     for (const id of [...this.holdRetry.keys()]) this.cancelRetry(id, true);
     this.unsubscribe?.();
     for (const id of [...this.views.keys()]) void this.drop(id);
+    for (const wake of [...this.waiters]) wake();
     await Promise.all([...this.closing]);
     await this.pulls;
   }
@@ -169,10 +203,52 @@ export class PoolSync {
     return this.views.get(peerId)?.host ?? undefined;
   }
 
-  /** `hostFor` with the signal that aborts when this view of the peer is dropped (the peer went offline). */
+  /**
+   * `hostFor` with the signal that aborts when this view of the peer is dropped (the peer went offline, or its link
+   * closed). A view already aborted is never handed out.
+   */
   viewFor(peerId: string): { host: Host; signal: AbortSignal } | undefined {
     const view = this.views.get(peerId);
-    return view?.host ? { host: view.host, signal: view.abort.signal } : undefined;
+    return view?.host && !view.abort.signal.aborted ? { host: view.host, signal: view.abort.signal } : undefined;
+  }
+
+  /**
+   * `viewFor`, or, while the net has the peer online but this node holds no view of it yet (it is being held again, say
+   * after its link closed), the view once it has one, waiting at most `waitMs`; undefined when there is none by then.
+   */
+  async awaitView(peerId: string, waitMs: number): Promise<{ host: Host; signal: AbortSignal } | undefined> {
+    const deadline = Date.now() + waitMs;
+    for (;;) {
+      const view = this.viewFor(peerId);
+      const left = deadline - Date.now();
+      if (view !== undefined || this.stopped || !this.deps.net.isOnline(peerId) || left <= 0) return view;
+      await new Promise<void>((resolve) => {
+        const wake = () => {
+          clearTimeout(timer);
+          this.waiters.delete(wake);
+          resolve();
+        };
+        const timer = setTimeout(wake, left);
+        timer.unref?.();
+        this.waiters.add(wake);
+      });
+    }
+  }
+
+  /** Why the peer's chord link last closed under a view this node held, when it has not been held again since. */
+  lastClose(peerId: string): string | undefined {
+    const reason = this.closes.get(peerId);
+    return reason === undefined ? undefined : `chord link closed: ${reason}`;
+  }
+
+  /**
+   * How this node stands with the peer's pool: since when it has had nothing from it (`behindSince`, an ISO time), once
+   * that is longer than `behindMs`, else null; and why its link last closed (`closed`), when it has not been held since.
+   */
+  linkState(peerId: string): { behindSince: string | null; closed: string | null } {
+    const last = this.heard.get(peerId);
+    const behind = last !== undefined && Date.now() - last > (this.deps.behindMs ?? BEHIND_MS);
+    return { behindSince: behind ? new Date(last).toISOString() : null, closed: this.closes.get(peerId) ?? null };
   }
 
   /**
@@ -214,12 +290,13 @@ export class PoolSync {
 
   private refreshInBackground(): void {
     this.refreshSelf().catch((err: unknown) => this.report(err));
+    this.watchViews();
     try {
       this.retryPulls();
     } catch (err) {
       // A database or file error here must not escape the timer; the next refresh tries again.
       const message = (err instanceof Error ? err.message : String(err)).replace(/\s+/g, " ").trim();
-      (this.deps.log ?? ((line: string) => console.error(line)))(`meddle: tokens: retrying value pulls failed: ${message}`);
+      this.log(`meddle: tokens: retrying value pulls failed: ${message}`);
     }
   }
 
@@ -246,6 +323,35 @@ export class PoolSync {
     }
   }
 
+  /**
+   * Holds again each peer the net has online whose view is missing (with no retry pending), or held but aborted, or
+   * silent: held, yet nothing delivered for `staleMs` (a healthy peer's roster changes with each of its self refreshes),
+   * or not held after that long (one aborted before it was held is `attach`'s to retry). The net for one, the view for
+   * another can die without the other noticing.
+   */
+  private watchViews(): void {
+    if (this.stopped) return;
+    const staleMs = this.deps.staleMs ?? STALE_MS;
+    const now = Date.now();
+    for (const id of this.deps.net.online()) {
+      if (id === this.deps.selfId) continue;
+      const view = this.views.get(id);
+      let why: string | null = null;
+      if (view === undefined) {
+        if ((this.holdRetry.get(id)?.timer ?? null) === null) why = "no view of it";
+      } else if (view.held && view.abort.signal.aborted) why = `its view was aborted (${messageOf(view.abort.signal.reason)})`;
+      else if (view.held && now - view.heardAt > staleMs) why = `nothing heard from it for ${durationOf(now - view.heardAt)}`;
+      else if (!view.held && now - view.startedAt > staleMs) why = `not held after ${durationOf(now - view.startedAt)}`;
+      if (why === null) continue;
+      this.log(`meddle: pool: holding the pool of ${shortId(id)} again: ${why}`);
+      this.hold(id);
+    }
+  }
+
+  private log(line: string): void {
+    (this.deps.log ?? ((l: string) => console.error(l)))(line);
+  }
+
   private report(err: unknown): void {
     if (!this.stopped) this.deps.onError?.(err);
   }
@@ -255,8 +361,10 @@ export class PoolSync {
     if (this.stopped) return;
     this.cancelRetry(id, false);
     void this.drop(id);
+    const now = Date.now();
+    if (!this.heard.has(id)) this.heard.set(id, now);
     const view: PeerView = {
-      host: null, abort: new AbortController(), tokenIds: new Set(), fetchToken: null,
+      host: null, abort: new AbortController(), held: false, startedAt: now, heardAt: now, tokenIds: new Set(), fetchToken: null,
       removed: "pending", removedRetry: { waitMs: this.deps.holdRetryMs ?? 1000, timer: null },
       heads: "pending", headsRetry: { waitMs: this.deps.holdRetryMs ?? 1000, timer: null },
     };
@@ -268,10 +376,18 @@ export class PoolSync {
    * Opens a `chord` stream to the peer and holds its PoolObject. A failure is reported (unless the connection it rode
    * on closed: the net then says the peer went, and holding starts again when it is back) and tried again while the
    * peer stays online, after 1 s doubling to 30 s: a peer that was not serving its PoolObject yet (it is still
-   * starting) is held once it does, without waiting for the connection to drop.
+   * starting) is held once it does, without waiting for the connection to drop. Once held, a link that closes under the
+   * view (chord's ping timeout, a reset stream) drops it and holds the peer again, the same way: the connection may well
+   * stay up, and the net then never says the peer went.
    */
   private async attach(id: string, view: PeerView): Promise<void> {
     const current = () => !this.stopped && this.views.get(id) === view;
+    const heard = () => {
+      if (!current()) return false;
+      view.heardAt = Date.now();
+      this.heard.set(id, view.heardAt);
+      return true;
+    };
     let closed: Promise<string> | null = null;
     try {
       const stream = await this.deps.net.openStream(id, { stream: "chord" });
@@ -281,8 +397,10 @@ export class PoolSync {
         link.close("bye");
         return;
       }
-      // Until the reference is held, a closed link fails the hold instead of leaving it waiting for a reconnect.
-      link.onClose((reason) => view.abort.abort(new Error(`chord link to ${shortId(id)} closed: ${reason}`)));
+      // Until the reference is held, a closed link fails the hold instead of leaving it waiting for a reconnect; after,
+      // it drops the view and holds the peer again.
+      const openedAt = Date.now();
+      link.onClose((reason) => this.linkClosed(id, view, reason, openedAt));
       view.host = createHost({
         name: `peer-view:${shortId(id)}`,
         self: "node",
@@ -290,14 +408,15 @@ export class PoolSync {
         upstream: { link, principal: `${PEER_PRINCIPAL_PREFIX}${id}` },
         onError: (err) => this.report(err),
       });
+      for (const wake of [...this.waiters]) wake();
       const pool = await view.host.get(PoolObject, {}, { signal: view.abort.signal });
       if (!current()) return;
       if (pool.variant !== "peer") throw new Error(`${shortId(id)} did not serve the peer variant of PoolObject`);
       pool.roster.subscribe((rows) => {
-        if (current() && this.deps.store.merge([...rows])) this.deps.onChange();
+        if (heard() && this.deps.store.merge([...rows])) this.deps.onChange();
       });
       pool.settings.subscribe((rows) => {
-        if (!current() || !this.deps.settings.merge([...rows])) return;
+        if (!heard() || !this.deps.settings.merge([...rows])) return;
         this.deps.settings.apply();
         this.deps.onChange();
       });
@@ -305,9 +424,11 @@ export class PoolSync {
       // so that one gone peer cannot hold up the chain (and `stop()`).
       view.fetchToken = (tokenId) => unlessAborted(pool.fetchToken({ id: tokenId }), view.abort.signal);
       // Held: a later failure backs off from the start again.
+      view.held = true;
       this.holdRetry.delete(id);
+      this.closes.delete(id);
       pool.tokens.subscribe((rows) => {
-        if (!current()) return;
+        if (!heard()) return;
         view.tokenIds = new Set(rows.filter((r) => !r.removed).map((r) => r.id));
         const merged = mergeTokens(this.deps.cfg, this.deps.db, rows);
         for (const id of merged.rejected) this.logRejected(id);
@@ -316,10 +437,10 @@ export class PoolSync {
         if (merged.changed) this.deps.onChange();
       });
       pool.lineRows.subscribe((rows) => {
-        if (current() && mergeLineRows(this.deps.db, rows).changed.length > 0) this.deps.onChange();
+        if (heard() && mergeLineRows(this.deps.db, rows).changed.length > 0) this.deps.onChange();
       });
       pool.branchRows.subscribe((rows) => {
-        if (current() && mergeBranchRows(this.deps.db, rows).changed.length > 0) this.deps.onChange();
+        if (heard() && mergeBranchRows(this.deps.db, rows).changed.length > 0) this.deps.onChange();
       });
       void this.holdRemoved(id, view);
       void this.holdHeads(id, view);
@@ -339,6 +460,21 @@ export class PoolSync {
       await this.drop(id);
       this.retryHold(id);
     }
+  }
+
+  /**
+   * The view's chord link closed. Aborts the view. Before its PoolObject is held, that fails the hold (`attach` reports
+   * it and tries again). After, unless this node closed it itself (dropping the view), logs why and how long the link
+   * was up, drops the view and holds the peer again after the backoff.
+   */
+  private linkClosed(id: string, view: PeerView, reason: string, openedAt: number): void {
+    const ours = this.stopped || this.views.get(id) !== view;
+    view.abort.abort(new Error(`chord link to ${shortId(id)} closed: ${reason}`));
+    if (ours || !view.held) return;
+    this.closes.set(id, reason);
+    this.log(`meddle: pool: chord link to ${shortId(id)} closed after ${durationOf(Date.now() - openedAt)}: ${reason}`);
+    void this.drop(id);
+    this.retryHold(id);
   }
 
   /**
@@ -414,7 +550,10 @@ export class PoolSync {
     }
   }
 
-  /** Holds the peer again after the wait its failures have earned, if it is still online and not held by then. */
+  /**
+   * Holds the peer again after the wait its failures have earned, if it is still online and not held by then (a view
+   * aborted meanwhile does not count as held).
+   */
   private retryHold(id: string): void {
     if (this.stopped) return;
     const first = this.deps.holdRetryMs ?? 1000;
@@ -424,7 +563,8 @@ export class PoolSync {
     entry.waitMs = Math.min(wait * 2, HOLD_RETRY_MAX_MS);
     entry.timer = setTimeout(() => {
       entry.timer = null;
-      if (!this.stopped && this.deps.net.isOnline(id) && !this.views.has(id)) this.hold(id);
+      const view = this.views.get(id);
+      if (!this.stopped && this.deps.net.isOnline(id) && (view === undefined || view.abort.signal.aborted)) this.hold(id);
     }, wait);
     entry.timer.unref?.();
     this.holdRetry.set(id, entry);
@@ -476,7 +616,7 @@ export class PoolSync {
     const key = id.slice(0, 80);
     if (this.rejectedLogged.has(key) || this.rejectedLogged.size >= MAX_LOGGED_REJECTIONS) return;
     this.rejectedLogged.add(key);
-    (this.deps.log ?? ((line: string) => console.error(line)))(`meddle: tokens: ignored replicated token ${JSON.stringify(key)}`);
+    this.log(`meddle: tokens: ignored replicated token ${JSON.stringify(key)}`);
   }
 
   /** Forgets the peer's view at once, ends its calls in flight and closes its client host, if it has one yet. */

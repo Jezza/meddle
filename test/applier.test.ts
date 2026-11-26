@@ -5,6 +5,7 @@ import { paths } from "../src/config";
 import { bookmarkRefs, changesIn, git, isJjRepo, jj, type BookmarkRef } from "../src/jj";
 import { applyProject, catchUp, startApplier } from "../src/projects/applier";
 import { ensureServiceRepo, type ReplicaDeps } from "../src/projects/replicas";
+import { awaitLine } from "../src/projects/lines";
 import { forgetProject, getProject } from "../src/projects/project";
 import { markRemoved } from "../src/pool/removed";
 import { deleteProjectRows, listBranchRows, listLineRows, waitingBranchRows, writeBranchRow, writeLineRow, type BranchRow, type LineRow } from "../src/pool/rows";
@@ -559,6 +560,51 @@ test("a pass that fails after the applier was stopped leaves the database alone"
     expect(unhandled).toEqual([]);
   } finally {
     process.off("unhandledRejection", onUnhandled);
+    await close();
+  }
+}, 60_000);
+
+test("awaitLine's timeout says what last went wrong getting the line", async () => {
+  const { nodes, close } = await poolNodes(2);
+  try {
+    const [n1, n2] = nodes as [GitPoolNode, GitPoolNode];
+    await peerReady(n2, n1);
+    // n1 is online, but its PoolObject cannot be had.
+    const pool: PoolRuntime = new Proxy(n2.pool, {
+      get(target, key, receiver) {
+        if (key === "peerRef") return () => Promise.reject(new Error(`not connected to ${shortId(n1.id)} (chord link closed: ping timeout)`));
+        return Reflect.get(target, key, receiver) as unknown;
+      },
+    });
+    let err: unknown = null;
+    await awaitLine({ ...depsOf(n2), pool }, n2.project.id, "t-missing", "p", 1500).catch((e: unknown) => { err = e; });
+    expect(String((err as Error).message)).toBe(
+      `line t-missing/p is not here yet (last error: not connected to ${shortId(n1.id)} (chord link closed: ping timeout))`,
+    );
+  } finally {
+    await close();
+  }
+}, 60_000);
+
+test("awaitLine fetches its own line's commit before the other commits the project's rows want", async () => {
+  const { nodes, close } = await poolNodes(3, { nodes: [{}, {}, { serveGit: false }] });
+  const n3Stall = stallGit(nodes[2]!, () => true);
+  try {
+    const [n1, n2, n3] = nodes as [GitPoolNode, GitPoolNode, GitPoolNode];
+    await peerReady(n2, n1);
+    const P = n1.project.id;
+    await ensureServiceRepo(depsOf(n2), P);
+    // A line of another task, held by n3, whose git never answers: listed (and so wanted) before the task's own.
+    const y = await commitOn(n1, n1.project.replica, mainRow(n1), "y");
+    writeLineRow(n3.db, { project: P, task: "a-other", name: "p", holder: n3.id, epoch: 0, commit: y, base: [], archived: false });
+    await lineRowOn(n2, P, "a-other", (r) => r.commit === y);
+    const x = await commitOn(n1, n1.project.replica, mainRow(n1), "x");
+    writeLineRow(n1.db, { project: P, task: "z-task", name: "p", holder: n1.id, epoch: 0, commit: x, base: [mainRow(n1)], archived: false });
+    await lineRowOn(n2, P, "z-task", (r) => r.commit === x);
+
+    expect(await awaitLine(depsOf(n2), P, "z-task", "p", 8000, { withBase: true })).toBe(x);
+  } finally {
+    await n3Stall.release();
     await close();
   }
 }, 60_000);

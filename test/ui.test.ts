@@ -47,8 +47,11 @@ test("viewOf and hashOf round-trip every route", () => {
     { name: "settings" },
     { name: "train", projectId: "p1" },
     { name: "train", projectId: "p/1", task: "t1" },
+    { name: "links" },
   ] as const;
   for (const view of views) expect(viewOf(hashOf(view))).toEqual(view);
+  expect(hashOf({ name: "links" })).toBe("#/links");
+  expect(viewOf("#/links/x")).toEqual({ name: "home" });
   expect(hashOf({ name: "train", projectId: "p/1" })).toBe("#/train/p%2F1");
   expect(hashOf({ name: "train", projectId: "p1", task: "t1" })).toBe("#/train/p1/t1");
   expect(viewOf("#/train/p1")).not.toHaveProperty("task");
@@ -392,6 +395,10 @@ test("the last failure names its build, node and reason; a node behind the pool'
   expect([...buildAlerts({ poolBuild: "n3w", nodes: [node({}), node({ node: "a", build: "n3w", mismatched: false })] }).keys()]).toEqual(["b"]);
   expect(nodeDot({ online: true, running: 2 }, "Update failed: x")).toBe("dot bad");
   expect(nodeDot({ online: true, running: 2 })).toBe("dot busy");
+  // Relayed: a mark of its own beside whatever the dot says; none while offline (there is no link).
+  expect(nodeDot({ online: true, running: 2 }, null, true)).toBe("dot busy relay");
+  expect(nodeDot({ online: true, running: 0 }, null, true)).toBe("dot ok relay");
+  expect(nodeDot({ online: false, running: 0 }, null, true)).toBe("dot off");
 });
 
 test("memorySource picks this node when it holds the project, else an online holder, and both can write", () => {

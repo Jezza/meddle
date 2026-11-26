@@ -3,13 +3,15 @@ import { mkdtemp, rm, stat } from "node:fs/promises";
 import { createHost, memoryLinkPair } from "@earendil-works/chord";
 import { ensureDataDirs, loadConfig, paths } from "../src/config";
 import { startPool } from "../src/pool/runtime";
-import { PoolObject } from "../src/state/contracts";
+import { PeerObject, PoolObject } from "../src/state/contracts";
 import { openDb } from "../src/store/db";
 import { addToken, listTokens, tokenFile, tokenId, tokenValue } from "../src/token";
-import { listBranchRows, settleBranchRows, waitingBranchRows, writeBranchRow, writeLineRow } from "../src/pool/rows";
+import { listBranchRows, listLineRows, settleBranchRows, waitingBranchRows, writeBranchRow, writeLineRow } from "../src/pool/rows";
 import { isRemoved, listRemoved, markRemoved } from "../src/pool/removed";
 import { HoldFailed } from "../src/pool/sync";
-import { POOL_ENV, linkPoolNodes, poolSummaryOf, threeNodes, twoNodes, type PoolNode, type TappedFrame } from "./pool-helpers";
+import { shortId } from "../src/pool/identity";
+import { selectedPath, type PeerStream } from "../src/pool/net";
+import { POOL_ENV, linkNodes, linkPoolNodes, peerReady, startPoolNode, poolSummaryOf, threeNodes, twoNodes, type PoolNode, type TappedFrame } from "./pool-helpers";
 
 const C = "c".repeat(64);
 const TOKENS = ["tok2", "tok3"];
@@ -238,3 +240,166 @@ test("a row written on a node fires its pool's change notification at once", asy
     await rm(home, { recursive: true, force: true });
   }
 }, 15_000);
+
+/** Keeps every `chord` stream `node` opens to its peers, in order. */
+function chordStreamsOf(node: PoolNode): PeerStream[] {
+  const opened: PeerStream[] = [];
+  const open = node.net.openStream.bind(node.net);
+  node.net.openStream = async (peerId, header) => {
+    const s = await open(peerId, header);
+    if (header.stream === "chord") opened.push(s);
+    return s;
+  };
+  return opened;
+}
+
+/** Ends a stream from this side, as a stalled or broken link would end: the connection under it stays up. */
+function breakStream(s: PeerStream): void {
+  void s.stream.send.reset(0n).catch(() => {});
+  void s.stream.recv.stop(0n).catch(() => {});
+}
+
+test("a peer view whose chord link closes while the peer stays online is held again and gets later rows and roster changes", async () => {
+  const { a, b, start, close } = await twoNodes({ start: false });
+  const opened = chordStreamsOf(a);
+  try {
+    start();
+    await until(() => knows(a, b) && a.sync.removedSupport(b.id) === "held");
+    const before = opened.length;
+
+    breakStream(opened.at(-1)!);
+    // The close is logged once, with the peer and why.
+    await until(() => a.logs.some((l) => l.includes(`chord link to ${shortId(b.id)} closed`)));
+    expect(a.logs.filter((l) => l.includes(`chord link to ${shortId(b.id)} closed`)).length).toBe(1);
+    expect(a.net.isOnline(b.id)).toBe(true);
+
+    // Held again over the same connection.
+    await until(() => opened.length > before && a.sync.removedSupport(b.id) === "held");
+    const row = { project: "p", task: "t", name: "w", holder: b.id, epoch: 0, commit: "d".repeat(40), base: [], archived: false };
+    writeLineRow(b.db, row);
+    await until(() => listLineRows(a.db, "p", "t").some((r) => r.name === "w"));
+    b.store.upsert({ ...b.store.row(b.id)!, nodeId: C, hostname: "host-c" });
+    b.changed();
+    await until(() => a.store.row(C)?.hostname === "host-c");
+    expect(a.sync.viewFor(b.id)?.signal.aborted).toBe(false);
+  } finally {
+    await close();
+  }
+}, 15_000);
+
+test("after a peer's chord link closes, its view is never handed out aborted, and awaitView waits for the one held again", async () => {
+  const { a, b, start, close } = await twoNodes({ start: false });
+  const opened = chordStreamsOf(a);
+  try {
+    start();
+    await until(() => knows(a, b));
+    breakStream(opened.at(-1)!);
+    await until(() => a.logs.some((l) => l.includes(`chord link to ${shortId(b.id)} closed`)));
+    expect(a.sync.viewFor(b.id)?.signal.aborted ?? false).toBe(false);
+    const view = await a.sync.awaitView(b.id, 5000);
+    expect(view?.signal.aborted).toBe(false);
+    const pool = await view!.host.get(PoolObject, {}, { signal: view!.signal });
+    expect(pool.variant).toBe("peer");
+    pool.release();
+  } finally {
+    await close();
+  }
+}, 15_000);
+
+test("a peer view that hears nothing for longer than staleMs while the peer is online is held again", async () => {
+  const { a, b, start, close } = await twoNodes({ start: false, sync: { refreshMs: 50, staleMs: 600 } });
+  const opened = chordStreamsOf(a);
+  try {
+    start();
+    await until(() => knows(a, b));
+    // b's roster ticks with each self refresh; with b's sync stopped it goes quiet, though the link stays up.
+    const before = opened.length;
+    await b.sync.stop();
+    await until(() => a.logs.some((l) => l.includes(`holding the pool of ${shortId(b.id)} again: nothing heard from it`)), 5000);
+    await until(() => opened.length > before, 5000);
+    expect(a.net.isOnline(b.id)).toBe(true);
+  } finally {
+    await close();
+  }
+}, 15_000);
+
+test("peerRef right after a peer's chord link closed waits for the view held again, over the same connection", async () => {
+  const A = await startPoolNode();
+  const B = await startPoolNode();
+  const opened: PeerStream[] = [];
+  const open = A.net.openStream.bind(A.net);
+  A.net.openStream = async (peerId, header) => {
+    const s = await open(peerId, header);
+    if (header.stream === "chord") opened.push(s);
+    return s;
+  };
+  try {
+    await linkNodes(A, B);
+    await peerReady(A, B);
+    const link = A.net.linkOf(B.id);
+    breakStream(opened.at(-1)!);
+    await until(() => A.logs.some((l) => l.includes(`chord link to ${shortId(B.id)} closed`)));
+    const ref = await A.pool.peerRef(B.id, PeerObject);
+    expect(ref.variant).toBe("peer");
+    ref.release();
+    expect(A.net.linkOf(B.id)).toEqual(link);
+  } finally {
+    for (const n of [A, B]) {
+      await n.close();
+      n.db.close();
+      await rm(n.home, { recursive: true, force: true });
+    }
+  }
+}, 30_000);
+
+/** A path snapshot as iroh reports one; only what `selectedPath` reads matters. */
+function snapshot(isSelected: boolean, isRelay: boolean, rttMs: number) {
+  const stats = { rttMs, udpTxDatagrams: 0, udpTxBytes: 0, udpRxDatagrams: 0, udpRxBytes: 0, cwnd: 0, congestionEvents: 0, lostPackets: 0, lostBytes: 0, currentMtu: 0 };
+  return { id: String(Math.random()), isSelected, remoteAddr: "x", isIp: !isRelay, isRelay, rttMs, stats };
+}
+
+test("selectedPath reads the path a connection uses: relayed or direct, and its round trip", () => {
+  expect(selectedPath([snapshot(false, false, 3), snapshot(true, true, 84)])).toEqual({ relay: true, rttMs: 84 });
+  expect(selectedPath([snapshot(true, false, 3), snapshot(false, true, 84)])).toEqual({ relay: false, rttMs: 3 });
+  expect(selectedPath([snapshot(false, true, 84)])).toBeNull();
+  expect(selectedPath([])).toBeNull();
+});
+
+test("a peer's link reads as direct with a round trip, and as behind once the peer's pool goes quiet", async () => {
+  const { a, b, close } = await twoNodes({ sync: { refreshMs: 50, behindMs: 400 } });
+  try {
+    await until(() => knows(a, b));
+    await until(() => a.net.pathOf(b.id)?.rttMs != null);
+    expect(a.net.pathOf(b.id)).toMatchObject({ relay: false });
+    expect(a.sync.linkState(b.id)).toEqual({ behindSince: null, closed: null });
+
+    // b's roster ticks with each self refresh; with b's sync stopped it goes quiet.
+    await b.sync.stop();
+    await until(() => a.sync.linkState(b.id).behindSince !== null, 5000);
+    expect(Date.parse(a.sync.linkState(b.id).behindSince!)).toBeLessThan(Date.now() - 400);
+  } finally {
+    await close();
+  }
+}, 15_000);
+
+test("a node's summary carries its links, and its peers have them", async () => {
+  const A = await startPoolNode();
+  const B = await startPoolNode();
+  try {
+    await linkNodes(A, B);
+    await peerReady(A, B);
+    await until(async () => {
+      await A.pool.refresh();
+      return A.store.row(A.id)?.summary?.links[B.id]?.rttMs != null;
+    });
+    expect(A.store.row(A.id)?.summary?.links[B.id]).toMatchObject({ relay: false, behindSince: null, closed: null });
+    // B has it from A's roster row.
+    await until(() => B.store.row(A.id)?.summary?.links[B.id] !== undefined);
+  } finally {
+    for (const n of [A, B]) {
+      await n.close();
+      n.db.close();
+      await rm(n.home, { recursive: true, force: true });
+    }
+  }
+}, 30_000);

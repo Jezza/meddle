@@ -22,7 +22,7 @@ import { PoolStore, type NodeSummary } from "../src/pool/store";
 import { startPool, type PoolSummaryDeps } from "../src/pool/runtime";
 import { rowChanges } from "../src/pool/rows";
 import { PoolSettings } from "../src/pool/settings";
-import { PoolSync, acceptPeerLinks } from "../src/pool/sync";
+import { PoolSync, acceptPeerLinks, type SyncDeps } from "../src/pool/sync";
 import { PeerObject } from "../src/state/contracts";
 import { createNodeHost } from "../src/state/host";
 import { startScopeSync } from "../src/scopes/sync";
@@ -108,9 +108,14 @@ export type PoolNode = {
   changed(): void;
   /** Everything reported to the net's, the sync's and the host's `onError`. */
   errors: unknown[];
+  /** The lines the sync logged. */
+  logs: string[];
 };
 
 const fast = { initialMs: 50, maxMs: 200 };
+
+/** The sync's periods a test may shorten. */
+export type SyncTiming = Partial<Pick<SyncDeps, "refreshMs" | "staleMs" | "behindMs">>;
 
 function notInThisTest(): never {
   throw new Error("not in this test");
@@ -121,6 +126,7 @@ async function poolNode(
   name: string,
   servePeers = true,
   serveRemoved = true,
+  syncOptions: SyncTiming = {},
 ): Promise<{ node: PoolNode; frames: TappedFrame[]; servePeers: () => void; stopAccepting: () => void; stopRows: () => void }> {
   const home = await mkdtemp(`/tmp/meddle-pool-${name}-`);
   const cfg = loadConfig({
@@ -132,10 +138,11 @@ async function poolNode(
   const store = new PoolStore(db);
   const identity = freshIdentity();
   const id = identity.id;
-  const summary: NodeSummary = { hostname: `host-${shortId(id)}`, version: "0.1.0", claudeCodeVersion: "2.0.0", hostsTasks: true, taskCount: 0, running: 0, limit: 0, projects: [], attachments: true, mergeStarts: true, acceptContinue: true };
+  const summary: NodeSummary = { hostname: `host-${shortId(id)}`, version: "0.1.0", claudeCodeVersion: "2.0.0", hostsTasks: true, taskCount: 0, running: 0, limit: 0, projects: [], attachments: true, mergeStarts: true, acceptContinue: true, links: {} };
   store.setSecret({ nodeId: id, hostname: summary.hostname }, DEFAULT_POOL_NAME, POOL_SECRET);
   const endpoint = await openEndpoint(cfg, identity);
   const errors: unknown[] = [];
+  const logs: string[] = [];
   const frames: TappedFrame[] = [];
   const onError = (err: unknown) => { errors.push(err); };
   const tap: LinkTap = (direction, text) => { frames.push({ direction, text }); };
@@ -157,7 +164,9 @@ async function poolNode(
   net.onPeer(() => changed());
   const settings = new PoolSettings(db, cfg, id, () => {});
   settings.apply();
-  const sync = new PoolSync({ cfg, db, store, net, selfId: id, settings, summary: () => summary, onChange: changed, onError, tap, holdRetryMs: 50 });
+  const sync = new PoolSync({ cfg, db, store, net, selfId: id, settings, summary: () => summary, onChange: changed, onError, tap, holdRetryMs: 50,
+    log: (line) => { logs.push(line); }, ...syncOptions,
+  });
   const settingsChanged = async () => {
     settings.apply();
     await sync.refreshSelf();
@@ -193,7 +202,7 @@ async function poolNode(
   };
   if (servePeers) serve();
   return {
-    node: { id, identity, home, cfg, db, store, net, host, sync, settings, summary, deps, changed, errors },
+    node: { id, identity, home, cfg, db, store, net, host, sync, settings, summary, deps, changed, errors, logs },
     frames,
     servePeers: serve,
     stopAccepting: () => stopAccepting(),
@@ -207,11 +216,12 @@ async function poolNode(
  * `framesOf(node)` collects. Each is offered the other's address unless `offerAddresses: false` (then only discovery
  * can connect them), and both dial at start. Started unless `start: false` (then call `start()`). With
  * `servePeersLater`, neither serves its PoolObject to the other until `servePeers()`, as a node still starting does.
- * The node named by `older` serves no RemovedProjectsObject, as a node of an older meddle. `close()` stops everything
+ * The node named by `older` serves no RemovedProjectsObject, as a node of an older meddle. `sync` shortens both syncs'
+ * periods. `close()` stops everything
  * and removes the homes.
  */
 export async function twoNodes(
-  options: { start?: boolean; offerAddresses?: boolean; servePeersLater?: boolean; older?: "a" | "b" } = {},
+  options: { start?: boolean; offerAddresses?: boolean; servePeersLater?: boolean; older?: "a" | "b"; sync?: SyncTiming } = {},
 ): Promise<{
   a: PoolNode; b: PoolNode;
   framesOf(node: PoolNode): TappedFrame[];
@@ -220,7 +230,9 @@ export async function twoNodes(
   close(): Promise<void>;
 }> {
   const serveNow = options.servePeersLater !== true;
-  const made = [await poolNode("a", serveNow, options.older !== "a"), await poolNode("b", serveNow, options.older !== "b")] as const;
+  const made = [
+    await poolNode("a", serveNow, options.older !== "a", options.sync), await poolNode("b", serveNow, options.older !== "b", options.sync),
+  ] as const;
   const [a, b] = [made[0].node, made[1].node];
   a.store.upsert({ ...a.store.row(a.id)!, nodeId: b.id, hostname: b.summary.hostname });
   b.store.upsert({ ...b.store.row(b.id)!, nodeId: a.id, hostname: a.summary.hostname });

@@ -14,7 +14,7 @@ import { dedupe } from "./report";
 import { rowChanges } from "./rows";
 import { poolKey, proofFor, verifyProof, type PoolKey } from "./secret";
 import { PoolSettings, discoveryLighthouseUrl } from "./settings";
-import { PoolStore, newestAddr, type NodeProject, type NodeSummary, type PoolIdentity, type WireAddr } from "./store";
+import { PoolStore, newestAddr, type NodeProject, type NodeSummary, type PeerLink, type PoolIdentity, type WireAddr } from "./store";
 import { HoldFailed, PoolSync, type RemovedSupport } from "./sync";
 
 export type PoolRuntime = {
@@ -61,8 +61,10 @@ export type PoolRuntime = {
    */
   onChange(cb: () => void): () => void;
   /**
-   * A reference to `contract` (input `{}`) on the peer, over this node's client host for it; rejects
-   * `not connected to <shortId>` when there is none. The caller releases it when done.
+   * A reference to `contract` (input `{}`) on the peer, over this node's client host for it. While the net has the peer
+   * online but that host is being made again (its link closed), waits for it up to 5 s. Rejects
+   * `not connected to <shortId>` when there is none, followed by why its link last closed when this node knows
+   * (`(chord link closed: ping timeout)`). The caller releases it when done.
    */
   peerRef<C extends AnyContract>(nodeId: string, contract: C): Promise<Ref<C>>;
   /**
@@ -90,6 +92,9 @@ export type PoolHooks = { onError?(err: unknown): void; log?(line: string): void
 
 /** How long `remove` waits for the removed node to see its removal and close its connection before cutting it off. */
 const REMOVAL_GRACE_MS = 1000;
+
+/** How long `peerRef` waits for a view of a peer the net has online, while it is being held (again). */
+const PEER_VIEW_WAIT_MS = 5000;
 /**
  * What `closed()` resolves to when a peer closed or refused this node as removed at the captured `updatedAt`, an ISO
  * time as the store writes it: anything else (`removed zzz`) is not a removal this node can date, and is ignored.
@@ -122,6 +127,8 @@ export async function startPool(cfg: NodeConfig, db: Database, summary: PoolSumm
   const log = hooks.log ?? ((line: string) => console.error(line));
   const settings = new PoolSettings(db, cfg, selfId, log);
   settings.apply();
+  /** This node's link with each peer it is connected to; none until the net and the sync below exist. */
+  let linksNow: () => Record<string, PeerLink> = () => ({});
   const liveSummary = async (): Promise<NodeSummary> => ({
     hostname: hostname(),
     version: summary.version,
@@ -134,6 +141,7 @@ export async function startPool(cfg: NodeConfig, db: Database, summary: PoolSumm
     attachments: true,
     mergeStarts: true,
     acceptContinue: true,
+    links: linksNow(),
   });
   let key: PoolKey | null;
   try {
@@ -264,6 +272,11 @@ export async function startPool(cfg: NodeConfig, db: Database, summary: PoolSumm
       hooks.onError?.(err);
     },
   });
+
+  linksNow = () => Object.fromEntries(net.online().map((id) => {
+    const path = net.pathOf(id);
+    return [id, { relay: path?.relay ?? false, rttMs: path?.rttMs ?? null, ...sync.linkState(id) }];
+  }));
 
   /**
    * Makes the connections follow the roster: every member (other than this node) that is not gone (`Presence`) is
@@ -467,8 +480,12 @@ export async function startPool(cfg: NodeConfig, db: Database, summary: PoolSumm
   const changes: Subscribable<null> = { subscribe: (cb) => onChange(() => cb(null)) };
 
   async function peerRef<C extends AnyContract>(nodeId: string, contract: C): Promise<Ref<C>> {
-    const view = sync.viewFor(nodeId);
-    if (view === undefined) throw new Error(`not connected to ${shortId(nodeId)}`);
+    // A peer online but not held this moment (held again after its link closed) is waited for, a little.
+    const view = await sync.awaitView(nodeId, PEER_VIEW_WAIT_MS);
+    if (view === undefined) {
+      const why = sync.lastClose(nodeId);
+      throw new Error(`not connected to ${shortId(nodeId)}${why === undefined ? "" : ` (${why})`}`);
+    }
     // A peer that drops while the reference is being taken fails it at once, not after chord's ready timeout.
     return view.host.get(contract, {} as InputOf<C>, { signal: view.signal });
   }

@@ -38,10 +38,12 @@ export function Unavailable({ status }: { status: HostStatus }) {
 
 /**
  * A node's dot class: red while it is on a build other than the pool's (`alert` says why), else green online, green
- * with a halo while it runs tasks, grey offline.
+ * with a halo while it runs tasks, grey offline. `relay`: this node's connection with it goes through a relay, a mark
+ * of its own beside the dot (none while offline).
  */
-export function nodeDot(node: { online: boolean; running: number }, alert: string | null = null): string {
-  return `dot ${alert !== null ? "bad" : !node.online ? "off" : node.running > 0 ? "busy" : "ok"}`;
+export function nodeDot(node: { online: boolean; running: number }, alert: string | null = null, relay = false): string {
+  const kind = alert !== null ? "bad" : !node.online ? "off" : node.running > 0 ? "busy" : "ok";
+  return `dot ${kind}${relay && node.online ? " relay" : ""}`;
 }
 
 /** The ids of the projects removed from the pool (`PoolIndex.removed`): a task of one cannot be restored. */

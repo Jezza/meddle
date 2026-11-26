@@ -95,6 +95,9 @@
   .dot.busy { background: var(--ok); box-shadow: 0 0 0 3px var(--ok-soft); }
   .dot.off { background: var(--faint); }
   .dot.bad { background: var(--bad); }
+  /* Relayed: a small mark off the dot's corner, in the same place whatever the dot shows. */
+  .dot.relay { position: relative; }
+  .dot.relay::after { content: ""; position: absolute; width: 3px; height: 3px; border-radius: 50%; background: var(--muted); top: -5px; right: -5px; }
 
   .boot { padding: 24px; }
   .app { display: grid; grid-template-columns: 290px minmax(0, 1fr); height: 100%; }
@@ -138,6 +141,19 @@
   .train-mark:not(.busy):not(.sel) { visibility: hidden; }
   .side-project:hover .train-mark:not(.busy), .side-project:focus-within .train-mark:not(.busy) { visibility: visible; }
   .train-mark svg, .side-row .queued-mark svg { width: 11px; height: 11px; }
+  a.train-mark.links-mark { text-decoration: none; }
+  .side-foot:hover .links-mark, .side-foot:focus-within .links-mark { visibility: visible; }
+  .links-scroll { overflow-x: auto; }
+  table.links { width: auto; }
+  table.links th, table.links td { white-space: nowrap; border-bottom: none; padding: 5px 9px; font-size: 12.5px; }
+  table.links td { border: 1px solid color-mix(in srgb, var(--line) 70%, transparent); font-variant-numeric: tabular-nums; }
+  table.links td[title]:hover { background: var(--hover); }
+  table.links td .dot { margin-right: 5px; }
+  table.links td.self { color: var(--faint); }
+  table.links td.warn, table.links th a.warn { color: var(--warn); }
+  table.links th a { color: var(--fg); }
+  /* The names stay in view while the columns scroll. */
+  table.links tbody th { text-align: right; position: sticky; left: 0; background: var(--bg); }
   .side-row .queued-mark { background: none; border: none; padding: 0; margin-right: 5px; vertical-align: -1px; color: var(--muted); }
   .side-row .queued-mark:hover:not(:disabled) { background: none; color: var(--fg); }
   .merge-mark { width: 11px; height: 11px; margin-right: 5px; vertical-align: -1px; color: var(--tint-purple); }

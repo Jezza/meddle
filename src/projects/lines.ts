@@ -227,7 +227,8 @@ const AWAIT_LINE_CATCH_UP_MS = 5000;
  * Task `taskId`'s line `name` of project `projectId` as this node's service repo has it: resolves its row's commit once
  * jj there knows it, and with `withBase` every commit of its row's base too (a line on a merge has several, the
  * first its commit). Until then it catches up on the project (`catchUp`, while no row has the line) or applies its rows
- * (`applyProject`, which fetches the commits), and rejects `line <t>/<n> is not here yet` after `timeoutMs`.
+ * (`applyProject`, which fetches the commits: this line's first), and rejects `line <t>/<n> is not here yet` after
+ * `timeoutMs`, followed by the last thing that went wrong on the way (`(last error: not connected to …)`), if any.
  */
 export async function awaitLine(
   deps: ReplicaDeps, projectId: string, taskId: string, name: string, timeoutMs: number, options: { withBase?: boolean } = {},
@@ -235,6 +236,8 @@ export async function awaitLine(
   const { cfg, db } = deps;
   const deadline = Date.now() + timeoutMs;
   let wait = AWAIT_LINE_POLL_MS;
+  let lastError: string | null = null;
+  const apply = { line: { task: taskId, name }, onError: (err: unknown) => { lastError = messageOf(err); } };
   for (;;) {
     const row = listLineRows(db, projectId, taskId).find((r) => r.name === name);
     const project = getProject(db, projectId);
@@ -244,16 +247,17 @@ export async function awaitLine(
       if (new Set(known.map((k) => k.commitId)).size === commits.size) return row.commit;
     }
     const left = deadline - Date.now();
-    if (left <= 0) throw new Error(`line ${taskId}/${name} is not here yet`);
+    if (left <= 0) throw new Error(`line ${taskId}/${name} is not here yet${lastError === null ? "" : ` (last error: ${lastError})`}`);
     try {
-      if (row?.commit != null) await applyProject(deps, projectId, left);
+      if (row?.commit != null) await applyProject(deps, projectId, left, apply);
       else {
-        await catchUp(deps, projectId, Math.min(left, AWAIT_LINE_CATCH_UP_MS));
+        await catchUp(deps, projectId, Math.min(left, AWAIT_LINE_CATCH_UP_MS), apply);
         // Caught up, and still no row: no peer has it yet, so look again less often.
         if (!listLineRows(db, projectId, taskId).some((r) => r.name === name)) wait = Math.min(wait * 2, AWAIT_LINE_POLL_MAX_MS);
       }
-    } catch {
-      // A service repo still being made, or a peer that did not answer: the next look tells.
+    } catch (err) {
+      // A service repo still being made, say: the next look tells, and the timeout says it if it was the last.
+      apply.onError(err);
     }
     await Bun.sleep(Math.min(wait, Math.max(0, deadline - Date.now())));
   }

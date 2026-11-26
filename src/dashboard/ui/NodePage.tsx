@@ -35,7 +35,7 @@ export function NodePage({ hosts, pool, index, nodeId, update }: {
   return (
     <>
       <PaneHead>
-        <span class={nodeDot(row, alert)} title={alert ?? undefined} />
+        <span class={nodeDot(row, alert, selfRow?.links[nodeId]?.relay === true)} title={alert ?? undefined} />
         <strong>{row.hostname}</strong>
         <span class="muted id" title={row.nodeId}>{shortId(row.nodeId)}</span>
         <span class="muted">{row.status === "removed" ? "removed from the pool" : nodeLineText(row, null, Date.now())}{nodeId === selfId && " · this node"}</span>
