@@ -393,7 +393,7 @@ test("a task without a project is scratch space: no workspace, no primary, no me
   expect(await Bun.file(`${paths(cfg).taskConfig(m.id)}/projects`).exists()).toBe(false);
   expect(await readdir(paths(cfg).taskConfig(m.id))).not.toContain("projects");
   expect(await readFile(`${task}/CLAUDE.md`, "utf8")).toBe(
-    "This task has no project attached. This folder is scratch space; it travels with the task.\n",
+    "This task has no project. Files here stay on this node: moving or archiving the task drops them.\n",
   );
   expect(cwdFor(m, cfg)).toEqual({ cwd: task, projectConfigRoot: null, settingSources: ["user"] });
   const env = buildEnv({

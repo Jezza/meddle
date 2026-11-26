@@ -27,7 +27,7 @@ export type SettingSource = "user" | "project" | "local";
 export function generatedClaudeMd(m: TaskManifest, projects: Project[], describe = DESCRIBE_PROMPT): string {
   if (projects.length === 0) {
     return [
-      "This task has no project attached. This folder is scratch space; it travels with the task.",
+      "This task has no project. Files here stay on this node: moving or archiving the task drops them.",
       "",
     ].join("\n");
   }
