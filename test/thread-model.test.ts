@@ -288,6 +288,34 @@ test("a task notification shows its summary, with how the task ended when the su
   ]);
 });
 
+test("a command's notice right under its own row leaves no line; further down, a whole command shows by its first line", () => {
+  const script = "python3 - <<'EOF'\nprint(1)\nEOF\nbun test 2>&1 | tail -30";
+  const long = `echo ${"x".repeat(200)}`;
+  const say = (seq: number) => ({ seq, message: { type: "assistant", message: { content: [{ type: "text", text: "Waiting" }] } } });
+  const items = buildThread([
+    call(1, "tA", "Bash", { command: script, run_in_background: true }),
+    sys(2, "task_started", { task_id: "c0", tool_use_id: "tA", task_type: "local_bash", is_backgrounded: true }),
+    sys(3, "task_notification", { task_id: "c0", tool_use_id: "tA", status: "completed", summary: script }),
+    call(4, "tB", "Bash", { command: script, run_in_background: true }),
+    say(5),
+    sys(6, "task_notification", { task_id: "c1", tool_use_id: "tB", status: "completed", summary: script }),
+    call(7, "tC", "Bash", { command: script, run_in_background: true }),
+    say(8),
+    sys(9, "task_notification", { task_id: "c2", tool_use_id: "tC", status: "failed", summary: `Background command "${script}" failed with exit code 1` }),
+    call(10, "tD", "Bash", { command: long, run_in_background: true }),
+    say(11),
+    sys(12, "task_notification", { task_id: "c3", tool_use_id: "tD", status: "completed", summary: long }),
+  ]);
+  expect(items.map((i) => i.kind === "tool" ? i.toolUseId : i.kind)).toEqual(
+    ["tA", "tB", "assistant", "status", "tC", "assistant", "status", "tD", "assistant", "status"]);
+  expect(isRunning(items[0] as ToolItem)).toBe(false);
+  expect(items.filter((i) => i.kind === "status")).toEqual([
+    { kind: "status", text: "python3 - <<'EOF' … (completed)" },
+    { kind: "status", text: `Background command "python3 - <<'EOF' …" failed with exit code 1` },
+    { kind: "status", text: `${long.slice(0, 120)}… (completed)` },
+  ]);
+});
+
 test("progress frames and bare request statuses leave no item", () => {
   const items = buildThread([
     { seq: 1, message: { type: "system", subtype: "status", status: "requesting" } },
@@ -443,14 +471,14 @@ test("a command's notice ends its row and keeps today's line at the top; a start
     // A report outside an agent's run is an ordinary call.
     call(12, "tH", "SubagentHandback", { message: "hi" }),
   ]);
-  expect(items.map((i) => i.kind)).toEqual(["tool", "unknown", "status", "status", "tool", "status", "tool", "status", "tool"]);
-  const [make, , madeLine, goneLine, watch, watchLine, agent, agentLine, stray] = items as [ToolItem, ThreadItem, ThreadItem, ThreadItem, ToolItem, ThreadItem, ToolItem, ThreadItem, ToolItem];
+  // The monitor's notice comes right under its row: no line, the row says it ended.
+  expect(items.map((i) => i.kind)).toEqual(["tool", "unknown", "status", "status", "tool", "tool", "status", "tool"]);
+  const [make, , madeLine, goneLine, watch, agent, agentLine, stray] = items as [ToolItem, ThreadItem, ThreadItem, ThreadItem, ToolItem, ToolItem, ThreadItem, ToolItem];
   expect(isRunning(make)).toBe(false);
   expect(backgroundMeta(make)).toBe("exit 2");
   expect(madeLine).toEqual({ kind: "status", text: 'Background command "make" failed with exit code 2' });
   expect(goneLine).toEqual({ kind: "status", text: "Task stopped" });
   expect(backgroundMeta(watch)).toBe("ended");
-  expect(watchLine).toEqual({ kind: "status", text: "Monitor ended (completed)" });
   expect(backgroundMeta(agent)).toBe("stopped");
   expect(agentLine).toEqual({ kind: "status", text: 'Agent "Review Task 2" stopped' });
   expect(stray).toMatchObject({ name: "SubagentHandback" });

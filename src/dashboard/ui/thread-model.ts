@@ -257,9 +257,12 @@ export function buildThread(events: Array<{ seq: number; message: unknown; at?: 
     // A summary may already say how the task ended ("… completed (exit code 0)"), or only what it was.
     const summary = str(m.summary);
     const status = str(m.status);
-    const text = summary === "" ? `Task ${status}` : status === "" || summary.includes(status) ? summary : `${summary} (${status})`;
     const named = tools.get(str(m.tool_use_id));
     const row = rows.get(str(m.task_id)) ?? named;
+    // A call with no description is named by its whole command: the line keeps only the command's first line.
+    const command = (row?.input as { command?: unknown } | null | undefined)?.command;
+    const said = typeof command === "string" && command !== "" ? summary.replace(command, shortCommand(command)) : summary;
+    const text = said === "" ? `Task ${status}` : status === "" || said.includes(status) ? said : `${said} (${status})`;
     if (row === undefined) {
       top.push({ kind: "status", text });
       return;
@@ -268,7 +271,8 @@ export function buildThread(events: Array<{ seq: number; message: unknown; at?: 
     if (named !== undefined) named.ended = row.ended;
     if (!topTools.has(row.toolUseId)) return;
     if (!isAgentCall(row)) {
-      top.push({ kind: "status", text });
+      // Right under its own row, the row's exit says it all.
+      if (top.at(-1) !== row) top.push({ kind: "status", text });
     } else {
       const label = `Agent "${str((row.input as { description?: unknown } | null)?.description)}"`;
       top.push({
@@ -509,6 +513,12 @@ export function toolSummary(input: unknown, max = 120): string {
     }
   }
   return "";
+}
+
+/** A command as one line: its first, marked `…` when there is more. */
+function shortCommand(command: string): string {
+  const line = toolSummary({ command });
+  return command.includes("\n") && !line.endsWith("…") ? `${line} …` : line;
 }
 
 /**
