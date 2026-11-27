@@ -16,7 +16,7 @@ import { homeTask } from "./sidebar-model";
 import { type NodeRef, type PoolIndex, usePoolIndex } from "./sources";
 import { TaskView } from "./Task";
 import { TrainPage } from "./Train";
-import { Blind, UpdateBar, useUpdate } from "./Update";
+import { Blind, UpdateBar, useBuildReload, useUpdate } from "./Update";
 import { buildAlerts, type UpdateView } from "./update-model";
 import { guardDrops } from "./attach-model";
 import { Glyph } from "./icons";
@@ -62,6 +62,7 @@ function Shell({ host, pool, node, view, notice, connected }: {
   const selfId = useValue(pool.self);
   const nodes = useValue(pool.nodes);
   const update = useUpdate(host);
+  useBuildReload(update);
   const alerts = update === null ? NO_ALERTS : buildAlerts(update);
   const nameOf = (nodeId: string) => nodes.find((n) => n.nodeId === nodeId)?.hostname ?? shortId(nodeId);
   const hosts = useMemo(() => new Hosts(selfId, host), [selfId, host]);

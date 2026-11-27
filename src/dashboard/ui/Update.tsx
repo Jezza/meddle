@@ -99,6 +99,22 @@ export function UpdateBar({ update, name, tasks }: { update: UpdateView; name(id
   );
 }
 
+/**
+ * Reloads the page once this node runs another build than the one it first reported: a page that slept through the
+ * swap (a phone's installed app in the background) never saw the blind, and would keep the old bundle. The first build
+ * is the page's, not a component's: the shell is mounted anew when the node comes back.
+ */
+export function useBuildReload(update: UpdateView | null): void {
+  const build = update?.build.buildId ?? null;
+  useEffect(() => {
+    if (build === null) return;
+    if (pageBuild === null) pageBuild = build;
+    else if (build !== pageBuild) location.reload();
+  }, [build]);
+}
+
+let pageBuild: string | null = null;
+
 /** How often a blind whose node went down for its swap looks for it again. */
 const BACK_POLL_MS = 2000;
 
