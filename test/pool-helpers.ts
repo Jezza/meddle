@@ -350,7 +350,7 @@ export async function startPoolNode(
     const { id } = await loadOrCreateIdentity(cfg);
     new PoolStore(db).setSecret({ nodeId: id, hostname: hostname() }, DEFAULT_POOL_NAME, secret);
   }
-  const metrics = new MetricsSampler({ taskPids: () => findTaskPids(cfg.taskRoot), intervalMs: 60_000, dataDir: cfg.dataDir });
+  const metrics = new MetricsSampler({ taskPids: () => findTaskPids(cfg.taskRoot), intervalMs: 60_000, dataDir: cfg.dataDir, taskRoot: cfg.taskRoot });
   /** Everything the runtime's net and sync reported. */
   const errors: unknown[] = [];
   const pool = await startPool(cfg, db, poolSummaryOf(cfg, db), { onError: (err) => errors.push(err), log: (line) => logs.push(line) });

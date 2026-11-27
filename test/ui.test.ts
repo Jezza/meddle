@@ -212,7 +212,7 @@ test("moveChoices lists every other member, takers first, the rest with why they
   expect(moveChoices(nodes, "a", "2.1.0").map((c) => [c.node.nodeId, c.reason])).toEqual([
     ["b", null],
     ["off", "offline"],
-    ["none", "hosts no tasks"],
+    ["none", "can't host tasks"],
     ["old", "Claude Code 2.0.0 ≠ 2.1.0"],
   ]);
   expect(moveChoices(nodes, "a", "unknown").every((c) => c.reason !== null)).toBe(true);

@@ -107,7 +107,7 @@ export function moveChoices<N extends MoveCandidate & { hostname: string }>(node
     .filter((n) => n.nodeId !== from && n.status === "member")
     .map((node): MoveChoice<N> => {
       const reason = !node.online ? "offline"
-        : !node.hostsTasks ? "hosts no tasks"
+        : !node.hostsTasks ? "can't host tasks"
         : unknownVersion(version) || unknownVersion(node.claudeCodeVersion) ? "Claude Code version unknown"
         : node.claudeCodeVersion !== version ? `Claude Code ${node.claudeCodeVersion} ≠ ${version}`
         : null;

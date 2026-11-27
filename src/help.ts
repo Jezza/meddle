@@ -33,7 +33,7 @@ const GROUPS: Group[] = [
       {
         name: "status",
         usage: ["status"],
-        summary: "Print this node's versions, data directory, task root, token, task count, id and pool, profile and memory, and pool updates.",
+        summary: "Print this node's versions, data directory, task root, task count, id and pool, profile and memory, and pool updates.",
         details:
           "Works with or without the node running, and creates nothing: before the node's first start it prints " +
           "`node (none yet)` and `pool (none yet)`; before `pool secret` ran, `pool (no secret set)`. Then the profile: " +

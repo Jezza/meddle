@@ -93,16 +93,16 @@ test("serve, add a project, run a task's turn, and report status", async () => {
     expect(lines[1]).toBe("claude code 2.1.328");
     expect(lines[2]).toBe(`data dir ${dir}/d`);
     expect(lines[3]).toBe(`task root ${dir}/t ok`);
-    expect(lines[4]).toMatch(/^token present expires \d{4}-\d\d-\d\dT[\d:.]+Z$/);
-    expect(lines[5]).toBe("tasks 1");
-    expect(lines[6]).toBe(`node ${node.id}`);
-    expect(lines[7]).toBe("pool (no secret set)");
+    // A usable token: no line for it.
+    expect(lines[4]).toBe("tasks 1");
+    expect(lines[5]).toBe(`node ${node.id}`);
+    expect(lines[6]).toBe("pool (no secret set)");
     // Its profile, seeded here with no peer to be behind.
-    expect(lines[8]).toBe("profile in step");
+    expect(lines[7]).toBe("profile in step");
     // Run from a checkout: never updated; no rollout has been heard of, and its own record is the only one.
-    expect(lines[9]).toMatch(/^build checkout \([a-z0-9]+-[a-z0-9]+\)$/);
-    expect(lines[10]).toMatch(/^node [0-9a-f]+ \(.+\) build checkout idle$/);
-    expect(lines).toHaveLength(11);
+    expect(lines[8]).toMatch(/^build checkout \([a-z0-9]+-[a-z0-9]+\)$/);
+    expect(lines[9]).toMatch(/^node [0-9a-f]+ \(.+\) build checkout idle$/);
+    expect(lines).toHaveLength(10);
   } finally {
     if (!stopped) await node.stop();
   }
@@ -113,7 +113,7 @@ test("status before the first serve has no node and no pool, and creates neither
   const status = await meddle(["status"], env);
   expect(status.stderr).toBe("");
   expect(status.code).toBe(0);
-  expect(status.stdout).toMatch(/tasks 0\nnode \(none yet\)\npool \(none yet\)\nbuild checkout \([a-z0-9-]+\)\n$/);
+  expect(status.stdout).toMatch(/ ok\nno usable token: turns cannot run\ntasks 0\nnode \(none yet\)\npool \(none yet\)\nbuild checkout \([a-z0-9-]+\)\n$/);
   expect(existsSync(`${dir}/d/secrets/iroh.key`)).toBe(false);
   expect(existsSync(`${dir}/d/meddle.sqlite`)).toBe(false);
 });

@@ -1,7 +1,7 @@
 // test/metrics.test.ts
 import { test, expect } from "bun:test";
 import { mkdtemp, mkdir, symlink } from "node:fs/promises";
-import { processTree, sampleTask, serviceRssKb, findTaskPids, MetricsSampler, type NodeMetrics } from "../src/metrics";
+import { processTree, sampleTask, serviceRssKb, findTaskPids, MetricsSampler, disks, type NodeMetrics } from "../src/metrics";
 
 function killTree(pid: number) {
   for (const p of processTree(pid).reverse()) {
@@ -54,7 +54,7 @@ test("findTaskPids maps a task's cwd to its shallowest descendant", async () => 
 test("MetricsSampler samples the node and each task, and stops cleanly", async () => {
   const dataDir = await mkdtemp("/tmp/meddle-metrics-");
   const p = Bun.spawn(["sleep", "5"], {});
-  const s = new MetricsSampler({ taskPids: () => ({ a: p.pid, b: process.pid }), intervalMs: 20, dataDir });
+  const s = new MetricsSampler({ taskPids: () => ({ a: p.pid, b: process.pid }), intervalMs: 20, dataDir, taskRoot: dataDir });
   try {
     expect(s.latest()).toBeNull();
     s.onSample(() => { throw new Error("a broken listener must not break sampling"); });
@@ -68,6 +68,7 @@ test("MetricsSampler samples the node and each task, and stops cleanly", async (
     expect(m.memTotalKb).toBeGreaterThan(0);
     expect(m.memAvailableKb).toBeGreaterThan(0);
     expect(m.diskFreeKb).toBeGreaterThan(0);
+    expect(m.disks.map((d) => d.holds)).toEqual([["data", "tasks"]]);
     expect(m.serviceRssKb).toBeGreaterThan(1000);
     expect(m.eventLoopLagMs).toBeGreaterThanOrEqual(0);
     expect(m.load1).toBeGreaterThanOrEqual(0);
@@ -83,4 +84,20 @@ test("MetricsSampler samples the node and each task, and stops cleanly", async (
     p.kill();
     await p.exited;
   }
+});
+
+test("disks merges a data dir and task root on one filesystem", async () => {
+  const dir = await mkdtemp("/tmp/meddle-disks-");
+  await mkdir(`${dir}/d`);
+  await mkdir(`${dir}/t`);
+  const found = disks(`${dir}/d`, `${dir}/t`);
+  expect(found).toHaveLength(1);
+  expect(found[0]!.holds).toEqual(["data", "tasks"]);
+  expect(found[0]!.freeKb).toBeGreaterThan(0);
+  expect(found[0]!.totalKb).toBeGreaterThanOrEqual(found[0]!.freeKb);
+});
+
+test("disks leaves out a path it cannot read", async () => {
+  const dir = await mkdtemp("/tmp/meddle-disks-");
+  expect(disks(dir, `${dir}/missing`).map((d) => d.holds)).toEqual([["data"]]);
 });

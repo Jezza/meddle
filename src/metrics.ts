@@ -1,12 +1,14 @@
 // src/metrics.ts — the service's own footprint and each task's process tree, from /proc (Linux).
 // On other platforms the /proc readers return empty/zero values instead of throwing.
-import { readdirSync, readFileSync, readlinkSync, realpathSync, statfsSync } from "node:fs";
+import { readdirSync, readFileSync, readlinkSync, realpathSync, statfsSync, statSync } from "node:fs";
 import { cpus } from "node:os";
 
 const linux = process.platform === "linux";
 
 export type ProcInfo = { pid: number; comm: string; rssKb: number };
 export type TaskMetrics = { childRssKb: number; totalRssKb: number };
+/** A filesystem meddle writes to: what of meddle's it holds (its data dir, its task root), and its space. */
+export type Disk = { holds: ("data" | "tasks")[]; freeKb: number; totalKb: number };
 export type NodeMetrics = {
   at: string;
   serviceRssKb: number;
@@ -17,6 +19,7 @@ export type NodeMetrics = {
   memAvailableKb: number;
   load1: number;
   diskFreeKb: number;
+  disks: Disk[];
 };
 
 function readText(path: string): string | null {
@@ -140,13 +143,31 @@ function diskFreeKb(dir: string): number {
   } catch { return 0; }
 }
 
+/**
+ * The filesystems of the data dir and the task root, one entry each, or one holding both when they share a device; a
+ * path that cannot be read (a task root not made yet) is left out.
+ */
+export function disks(dataDir: string, taskRoot: string): Disk[] {
+  const out: (Disk & { dev: number })[] = [];
+  for (const [holds, dir] of [["data", dataDir], ["tasks", taskRoot]] as const) {
+    try {
+      const dev = statSync(dir).dev;
+      const same = out.find((d) => d.dev === dev);
+      if (same !== undefined) { same.holds.push(holds); continue; }
+      const s = statfsSync(dir);
+      out.push({ dev, holds: [holds], freeKb: Math.floor((Number(s.bavail) * Number(s.bsize)) / 1024), totalKb: Math.floor((Number(s.blocks) * Number(s.bsize)) / 1024) });
+    } catch {}
+  }
+  return out.map(({ holds, freeKb, totalKb }) => ({ holds, freeKb, totalKb }));
+}
+
 export class MetricsSampler {
   private interval: ReturnType<typeof setInterval> | null = null;
   private probe: ReturnType<typeof setTimeout> | null = null;
   private last: NodeMetrics | null = null;
   private listeners = new Set<(m: NodeMetrics) => void>();
 
-  constructor(private opts: { taskPids: () => Record<string, number>; intervalMs: number; dataDir: string }) {}
+  constructor(private opts: { taskPids: () => Record<string, number>; intervalMs: number; dataDir: string; taskRoot: string }) {}
 
   /** Samples at once, then every `intervalMs`; the timer does not keep the process alive. */
   start(): void {
@@ -196,6 +217,7 @@ export class MetricsSampler {
       ...memInfo(),
       load1: load1(),
       diskFreeKb: diskFreeKb(this.opts.dataDir),
+      disks: disks(this.opts.dataDir, this.opts.taskRoot),
     };
   }
 

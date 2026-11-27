@@ -262,6 +262,7 @@ async function serve(): Promise<number> {
       taskPids: () => findTaskPids(cfg.taskRoot),
       intervalMs: 5000,
       dataDir: cfg.dataDir,
+      taskRoot: cfg.taskRoot,
     }));
     metrics.start();
     const host = (node.host = createNodeHost({ cfg, db, runner, metrics, claudeCodeVersion: claudeCodeVersion(), pool, inputHold, scopeSync }));
@@ -383,22 +384,19 @@ async function runnerDeps(cfg: NodeConfig, env = process.env): Promise<RunnerDep
 }
 
 /**
- * Version, Claude Code version, data dir, task root, token, task count, node id and pool, then pool updates: this
- * node's build, the pool's, every node's build and update state, and the current rollout or its failure
- * (`statusLines`). Reads the database read-only and creates neither it nor the node's key.
+ * Version, Claude Code version, data dir, task root, `no usable token` when no turn could run, task count, node id
+ * and pool, then pool updates: this node's build, the pool's, every node's build and update state, and the current
+ * rollout or its failure (`statusLines`). Reads the database read-only and creates neither it nor the node's key.
  */
 async function status(): Promise<number> {
   const cfg = loadConfig();
   const root = await checkTaskRoot(cfg);
-  const token = await readDb(cfg, async (db) => {
-    const active = await activeToken(cfg, db);
-    return active === null ? null : listTokens(db).find((t) => t.id === active)?.expiresAt ?? null;
-  });
+  const usable = (await readDb(cfg, async (db) => (await activeToken(cfg, db)) !== null)) ?? false;
   console.log(`meddle ${VERSION}`);
   console.log(`claude code ${claudeCodeVersion()}`);
   console.log(`data dir ${cfg.dataDir}`);
   console.log(root.ok ? `task root ${cfg.taskRoot} ok` : root.reason);
-  console.log(`token ${token === null ? "absent" : `present expires ${token}`}`);
+  if (!usable) console.log("no usable token: turns cannot run");
   console.log(`tasks ${(await readDb(cfg, (db) => listLiveTasks(db).length)) ?? 0}`);
   console.log(`node ${existsSync(paths(cfg).irohKey) ? (await loadOrCreateIdentity(cfg)).id : "(none yet)"}`);
   console.log((await readDb(cfg, poolLine)) ?? "pool (none yet)");

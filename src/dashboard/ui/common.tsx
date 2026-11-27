@@ -270,10 +270,6 @@ export function tokenText(token: { present: boolean; expiresAt: string | null })
   return `${days < 0 ? "expired" : `expires in ${days} days`} (${new Date(token.expiresAt).toLocaleDateString()})`;
 }
 
-export function mb(kb: number): string {
-  return kb >= 1024 * 1024 ? `${(kb / 1024 / 1024).toFixed(1)} GiB` : `${(kb / 1024).toFixed(0)} MiB`;
-}
-
 export type Model = Ref<typeof NodeObject>["models"]["value"][number];
 
 /** What a model of unknown efforts is offered. */

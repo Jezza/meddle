@@ -89,6 +89,12 @@ export const NodeMetricsSchema = Type.Object({
   memAvailableKb: Type.Number(),
   load1: Type.Number(),
   diskFreeKb: Type.Number(),
+  /** The filesystems of the data dir and the task root (`disks`); absent from a node of an older meddle. */
+  disks: Type.Optional(Type.Array(Type.Object({
+    holds: Type.Array(Type.Union([Type.Literal("data"), Type.Literal("tasks")])),
+    freeKb: Type.Number(),
+    totalKb: Type.Number(),
+  }))),
 });
 
 /** A limit window of a token's plan usage (`UsageWindow`): the share used, 0–1, and when it resets. */
