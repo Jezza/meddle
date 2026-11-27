@@ -675,7 +675,7 @@ function RunLine({ steps }: { steps: readonly ToolItem[] }) {
   const detailed = useMemo((): ThreadContext => ({ ...ctx, view: "detailed" }), [ctx]);
   const items = useMemo(() => foldSteps(steps), [steps]);
   return (
-    <details class="run">
+    <details class="call-run">
       <summary>{steps.length} {steps.length === 1 ? "tool" : "tools"}</summary>
       <div class="sub"><ThreadView.Provider value={detailed}><Items items={items} /></ThreadView.Provider></div>
     </details>
