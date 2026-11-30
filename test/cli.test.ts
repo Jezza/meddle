@@ -496,7 +496,7 @@ test("project sync is no command, and project add takes no --sync", async () => 
   }
 });
 
-test("task list prints every task of the pool, this node's first, archived ones last, each with its node and projects", async () => {
+test("task list prints the pool's live tasks, this node's first, each with its node and projects, and counts the archived; --archived lists those last", async () => {
   const { acceptDashboardStreams } = await import("../src/dashboard/tunnel");
   const { A, B, close } = await twoPoolNodes();
   const dashboard = await startDashboard({ ...A.cfg, port: 0 }, A.host, A.pool);
@@ -517,25 +517,43 @@ test("task list prints every task of the pool, this node's first, archived ones 
     expect(out.stderr).toBe("");
     expect(out.code).toBe(0);
     const [sa, sb] = [shortId(A.id), shortId(B.id)];
-    // A table: a header, then a row per task, the columns two or more spaces apart.
-    const cells = out.stdout.trimEnd().split("\n").map((line) => line.split(/ {2,}/));
-    expect(cells).toEqual([
+    const [ha, hb] = [A.store.row(A.id)!.hostname, A.store.row(B.id)!.hostname];
+    // A table: a header, then a row per live task, the columns two or more spaces apart; then each node's archived count.
+    const lines = out.stdout.trimEnd().split("\n");
+    expect(lines.slice(0, -1).map((line) => line.split(/ {2,}/))).toEqual([
       ["ID", "STATE", "NODE", "HOST", "PROJECTS", "TITLE"],
-      [first.id, "idle", sa, A.store.row(A.id)!.hostname, "a", "first on A"],
-      [loose.id, "archived", sa, A.store.row(A.id)!.hostname, "-", "no project"],
-      [onB.id, "idle", sb, A.store.row(B.id)!.hostname, "a", "on B"],
+      [first.id, "idle", sa, ha, "a", "first on A"],
+      [onB.id, "idle", sb, hb, "a", "on B"],
     ]);
+    expect(lines.at(-1)).toBe(`${sa} (${ha}): 1 archived`);
     expect(out.stdout).not.toContain("\x1b[");
 
-    // --json: the same tasks as one JSON array, each node by its full id, each project by its id and name.
+    // --archived: those too, each node's after its others, and no count.
+    const all = await meddle(["task", "list", "--archived"], env);
+    expect(all.stderr).toBe("");
+    expect(all.code).toBe(0);
+    expect(all.stdout.trimEnd().split("\n").map((line) => line.split(/ {2,}/))).toEqual([
+      ["ID", "STATE", "NODE", "HOST", "PROJECTS", "TITLE"],
+      [first.id, "idle", sa, ha, "a", "first on A"],
+      [loose.id, "archived", sa, ha, "-", "no project"],
+      [onB.id, "idle", sb, hb, "a", "on B"],
+    ]);
+
+    // --json: the live tasks as one JSON array, each node by its full id, each project by its id and name; with
+    // --archived, the archived ones too.
+    const firstJson = { id: first.id, state: "idle", node: A.id, host: ha, projects: [{ id: A.project.id, name: "a" }], title: "first on A" };
+    const looseJson = { id: loose.id, state: "archived", node: A.id, host: ha, projects: [], title: "no project" };
+    const onBJson = { id: onB.id, state: "idle", node: B.id, host: hb, projects: [{ id: B.project.id, name: "a" }], title: "on B" };
     const json = await meddle(["task", "list", "--json"], env);
     expect(json.stderr).toBe("");
     expect(json.code).toBe(0);
-    expect(JSON.parse(json.stdout)).toEqual([
-      { id: first.id, state: "idle", node: A.id, host: A.store.row(A.id)!.hostname, projects: [{ id: A.project.id, name: "a" }], title: "first on A" },
-      { id: loose.id, state: "archived", node: A.id, host: A.store.row(A.id)!.hostname, projects: [], title: "no project" },
-      { id: onB.id, state: "idle", node: B.id, host: A.store.row(B.id)!.hostname, projects: [{ id: B.project.id, name: "a" }], title: "on B" },
-    ]);
+    expect(JSON.parse(json.stdout)).toEqual([firstJson, onBJson]);
+    for (const args of [["--json", "--archived"], ["--archived", "--json"]]) {
+      const both = await meddle(["task", "list", ...args], env);
+      expect(both.stderr).toBe("");
+      expect(JSON.parse(both.stdout)).toEqual([firstJson, looseJson, onBJson]);
+    }
+    expect(await meddle(["task", "list", "--archived", "--archived"], env)).toMatchObject({ code: 2, stdout: "" });
 
     // A task is named by a unique prefix, and acted on at the node holding it, from this one: even when this node
     // keeps a row of it from before it moved away, `delete` goes to where it lives (and an idle task is refused).
@@ -565,8 +583,8 @@ test("task list prints every task of the pool, this node's first, archived ones 
     stopTunnels = () => {};
     const silent = await meddle(["task", "list"], env);
     expect(silent.code).toBe(0);
-    expect(silent.stdout.trimEnd().split("\n")).toHaveLength(3);
-    expect(silent.stderr).toBe(`${sb} (${A.store.row(B.id)!.hostname}) did not answer: its tasks are not listed\n`);
+    expect(silent.stdout.trimEnd().split("\n")).toEqual([expect.stringContaining("ID"), expect.stringContaining(first.id), `${sa} (${ha}): 1 archived`]);
+    expect(silent.stderr).toBe(`${sb} (${hb}) did not answer: its tasks are not listed\n`);
   } finally {
     stopTunnels();
     await dashboard.stop();

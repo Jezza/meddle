@@ -85,7 +85,7 @@ const USAGE = `usage: meddle --version
        meddle project remove <id|name>
        meddle checkout <id|name> [<dir>]
        meddle task new [<prompt>] [--title <t>] [--project <id|name> [--rev <rev>] [--edit]]... [--node <id|prefix> | --here]
-       meddle task list
+       meddle task list [--archived] [--json]
        meddle task prompt <id> <text> | meddle task retry <id>
        meddle task move <id> <node> [--now] | meddle task move <id> --now | meddle task move <id> --cancel
        meddle task archive <id> | meddle task delete <id>
@@ -1027,36 +1027,46 @@ const REMOTE_TASKS_MS = 10_000;
 /** One task as `task list` prints it. */
 type TaskLine = { id: string; state: string; title: string; projects: string[]; projectIds: string[]; createdAt: string };
 
-/** The tasks on the node `host` serves: those that live there, then those archived there, each oldest first. */
-async function tasksOf(host: Host): Promise<TaskLine[]> {
+/** The tasks on the node `host` serves, each oldest first, and the ids of those archived there. */
+type NodeTasks = { tasks: TaskLine[]; archivedIds: string[] };
+
+/**
+ * The tasks on the node `host` serves: those that live there, then (`archived`) those archived there, each oldest
+ * first, all asked for at once; without `archived` the archived ones are ids alone.
+ */
+async function tasksOf(host: Host, archived: boolean): Promise<NodeTasks> {
   const node = await host.get(NodeObject, {});
-  let ids: string[];
+  let live: string[];
+  let archivedIds: string[];
   try {
-    ids = [...node.taskIds.value, ...node.archivedIds.value];
+    live = [...node.taskIds.value];
+    archivedIds = [...node.archivedIds.value];
   } finally {
     node.release();
   }
-  const lines: TaskLine[] = [];
-  for (const id of ids) {
+  const read = async (id: string): Promise<TaskLine> => {
     const task = await host.get(TaskObject, { id });
     try {
       const m = task.manifest.value;
-      lines.push({ id, state: task.state.value, title: m.title, projects: m.projects.map((p) => p.name), projectIds: m.projects.map((p) => p.id), createdAt: m.createdAt });
+      return { id, state: task.state.value, title: m.title, projects: m.projects.map((p) => p.name), projectIds: m.projects.map((p) => p.id), createdAt: m.createdAt };
     } finally {
       task.release();
     }
-  }
-  const archived = (t: TaskLine) => (t.state === "archived" ? 1 : 0);
-  return lines.sort((a, b) => archived(a) - archived(b) || a.createdAt.localeCompare(b.createdAt));
+  };
+  const lines = await Promise.all((archived ? [...live, ...archivedIds] : live).map(read));
+  const rank = (t: TaskLine) => (t.state === "archived" ? 1 : 0);
+  return { tasks: lines.sort((a, b) => rank(a) - rank(b) || a.createdAt.localeCompare(b.createdAt)), archivedIds };
 }
 
-/** Every task of the pool as the CLI finds it, and where. */
+/** The pool's tasks as the CLI finds them, and where. */
 type PoolTasks = {
   self: string;
   /** The whole roster (removed nodes too, as node ids resolve against it). */
   nodes: RosterNode[];
-  /** The tasks that live or are archived on each member read, node by node, this node first. */
+  /** The tasks that live on each member read (and those archived there, when asked for), node by node, this node first. */
   tasks: (TaskLine & { nodeId: string })[];
+  /** The tasks archived on each member read, by id alone, node by node: enough to name one and find its node. */
+  archived: { id: string; nodeId: string }[];
   /** This node's task rows of every state, by id: a task that moved away keeps one here (`task delete` takes it). */
   localRows: Map<string, string>;
   /** Why some members' tasks are missing: one line each (offline, gone, not answering). */
@@ -1064,68 +1074,73 @@ type PoolTasks = {
 };
 
 /**
- * Reads every task of the pool: this node's over `client`, each online member's over the node's tunnel (as the
- * dashboard does), giving up on one that does not answer within `REMOTE_TASKS_MS`. `localOnly` reads this node's
- * alone (the roster still whole).
+ * Reads the pool's tasks: this node's over `client`, each online member's over the node's tunnel (as the dashboard
+ * does), all members at once, giving up on one that does not answer within `REMOTE_TASKS_MS`. Archived tasks are read
+ * as ids alone unless `archived`. `localOnly` reads this node's alone (the roster still whole).
  */
-async function collectTasks(client: Host, localOnly = false): Promise<PoolTasks> {
+async function collectTasks(client: Host, { localOnly = false, archived = false } = {}): Promise<PoolTasks> {
   const pool = await poolView(client);
   const self = pool.self.value;
   const nodes = [...pool.nodes.value];
   pool.release();
   const cfg = loadConfig();
   const rows = await readDb(cfg, (db) => db.query<{ id: string; state: string }, []>("SELECT id, state FROM tasks").all());
-  const out: PoolTasks = { self, nodes, tasks: [], localRows: new Map((rows ?? []).map((r) => [r.id, r.state])), unread: [] };
+  const out: PoolTasks = { self, nodes, tasks: [], archived: [], localRows: new Map((rows ?? []).map((r) => [r.id, r.state])), unread: [] };
   const members = nodes.filter((n) => n.status !== "removed").sort((x, y) => Number(y.nodeId === self) - Number(x.nodeId === self));
-  for (const n of members) {
+  /** One member's tasks, or why they are not listed (`null` when it is not to be asked). */
+  const readMember = async (n: RosterNode): Promise<NodeTasks | string | null> => {
     const label = nodeLabel(nodes, n.nodeId);
     if (n.nodeId !== self && !n.online) {
-      if (n.taskCount > 0) out.unread.push(`${label} is ${n.gone ? "gone" : "offline"}: its ${n.taskCount} task(s) are not listed`);
-      continue;
+      return n.taskCount > 0 ? `${label} is ${n.gone ? "gone" : "offline"}: its ${n.taskCount} task(s) are not listed` : null;
     }
-    let tasks: TaskLine[];
-    if (n.nodeId === self) tasks = await tasksOf(client);
-    else if (localOnly) continue;
-    else {
-      const remote = await connect(`/ws/node/${n.nodeId}`);
-      try {
-        // A node of an older meddle cannot be asked for its tasks at all (chord refuses the binding), not even by id.
-        let older = false;
-        const read = tasksOf(remote.client).catch((err: unknown) => {
-          older = olderHolder(err);
-          return null;
-        });
-        const answered = await Promise.race([read, Bun.sleep(REMOTE_TASKS_MS).then(() => "late" as const)]);
-        if (answered === null || answered === "late") {
-          out.unread.push(older ? `${label} runs an older meddle: its tasks are not listed` : `${label} did not answer: its tasks are not listed`);
-          continue;
-        }
-        tasks = answered;
-      } finally {
-        await remote.client.close();
+    if (n.nodeId === self) return tasksOf(client, archived);
+    if (localOnly) return null;
+    const remote = await connect(`/ws/node/${n.nodeId}`);
+    try {
+      // A node of an older meddle cannot be asked for its tasks at all (chord refuses the binding), not even by id.
+      let older = false;
+      const read = tasksOf(remote.client, archived).catch((err: unknown) => {
+        older = olderHolder(err);
+        return null;
+      });
+      const answered = await Promise.race([read, Bun.sleep(REMOTE_TASKS_MS).then(() => "late" as const)]);
+      if (answered === null || answered === "late") {
+        return older ? `${label} runs an older meddle: its tasks are not listed` : `${label} did not answer: its tasks are not listed`;
       }
+      return answered;
+    } finally {
+      await remote.client.close();
     }
-    for (const t of tasks) out.tasks.push({ ...t, nodeId: n.nodeId });
+  };
+  const read = await Promise.all(members.map(readMember));
+  for (const [i, r] of read.entries()) {
+    const nodeId = members[i]!.nodeId;
+    if (r === null) continue;
+    if (typeof r === "string") out.unread.push(r);
+    else {
+      for (const t of r.tasks) out.tasks.push({ ...t, nodeId });
+      for (const id of r.archivedIds) out.archived.push({ id, nodeId });
+    }
   }
   return out;
 }
 
 /**
- * The task `text` names (its id, or a unique prefix of one among every task of the pool) and the node to act on it
- * at: the node it lives or is archived on; this node when no member has it (only a row this node kept of a task that
- * moved away, which `task delete` takes).
+ * The task `text` names (its id, or a unique prefix of one among every task of the pool, archived ones included) and
+ * the node to act on it at: the node it lives or is archived on; this node when no member has it (only a row this node
+ * kept of a task that moved away, which `task delete` takes).
  */
 function findTask(pt: PoolTasks, text: string): { id: string; holder: string } {
   let id: string;
   try {
-    id = resolveId([...pt.tasks.map((t) => t.id), ...pt.localRows.keys()], text, "task");
+    id = resolveId([...pt.tasks.map((t) => t.id), ...pt.archived.map((t) => t.id), ...pt.localRows.keys()], text, "task");
   } catch (err) {
     const message = (err as Error).message;
     if (message.startsWith("no such task") && pt.unread.length > 0) throw new Error(`${message} (${pt.unread.join("; ")})`);
     throw err;
   }
-  const live = pt.tasks.find((t) => t.id === id);
-  return { id, holder: live?.nodeId ?? pt.self };
+  const held = pt.tasks.find((t) => t.id === id) ?? pt.archived.find((t) => t.id === id);
+  return { id, holder: held?.nodeId ?? pt.self };
 }
 
 /** Runs `use` against the node holding the task `text` names: this node's host, or the holder's over the tunnel. */
@@ -1134,9 +1149,10 @@ function withTask(
   use: (host: Host, socket: WebSocket, id: string, holder: string, pt: PoolTasks) => Promise<number>,
 ): Promise<number> {
   return withNode(async (client, socket) => {
-    // A task living here named by its whole id needs no other node asked; a prefix is resolved over the whole pool.
-    const local = await collectTasks(client, true);
-    const pt = local.tasks.some((t) => t.id === text) ? local : await collectTasks(client);
+    // A task living or archived here named by its whole id needs no other node asked; a prefix is resolved over the whole pool.
+    const local = await collectTasks(client, { localOnly: true });
+    const here = local.tasks.some((t) => t.id === text) || local.archived.some((t) => t.id === text);
+    const pt = here ? local : await collectTasks(client);
     const { id, holder } = findTask(pt, text);
     if (holder === pt.self) return use(client, socket, id, holder, pt);
     const remote = await connect(`/ws/node/${holder}`);
@@ -1149,15 +1165,17 @@ function withTask(
 }
 
 /**
- * Every task of the pool as a table, node by node (this one first), archived ones after the others: id (its unique
- * prefix highlighted), state, node, host, projects (comma-separated, `-` for none) and title. An offline member's
- * tasks cannot be read: a line on stderr says how many it had when last heard of. One that is online but does not
- * answer within `REMOTE_TASKS_MS` is reported on stderr. No tasks, no output. `json`: one JSON array instead, each
- * task's node by its full id, its host null when unknown, and its projects by id and name.
+ * The pool's live tasks as a table, node by node (this one first): id (its unique prefix highlighted), state, node,
+ * host, projects (comma-separated, `-` for none) and title; then a line for each node with archived tasks saying how
+ * many. `archived`: those are read and listed too, in the table, each node's after its others, and no such lines. An
+ * offline member's tasks cannot be read: a line on stderr says how many it had when last heard of. One that is online
+ * but does not answer within `REMOTE_TASKS_MS` is reported on stderr. No tasks, no output. `json`: one JSON array of
+ * the tasks the table would list instead, each task's node by its full id, its host null when unknown, and its
+ * projects by id and name.
  */
-function taskList(json: boolean): Promise<number> {
+function taskList(json: boolean, archived: boolean): Promise<number> {
   return withNode(async (client) => {
-    const pt = await collectTasks(client);
+    const pt = await collectTasks(client, { archived });
     for (const line of pt.unread) console.error(line);
     if (json) {
       console.log(JSON.stringify(pt.tasks.map((t) => {
@@ -1173,25 +1191,30 @@ function taskList(json: boolean): Promise<number> {
       })));
       return 0;
     }
-    if (pt.tasks.length === 0) return 0;
     const colour = wantsColour(process.stdout);
-    const c = palette(colour);
-    const taskPrefixes = uniquePrefixLengths([...pt.tasks.map((t) => t.id), ...pt.localRows.keys()]);
-    const nodePrefixes = uniquePrefixLengths(pt.nodes.map((n) => n.nodeId));
-    const state = (s: string) => (s === "running" ? c.green(s) : s === "waiting" ? c.yellow(s) : s === "moving" || s === "receiving" ? c.cyan(s) : s);
-    const rows = pt.tasks.map((t) => {
-      const node = pt.nodes.find((n) => n.nodeId === t.nodeId);
-      const host = node === undefined || node.hostname === shortId(t.nodeId) ? "-" : node.hostname;
-      return [
-        highlightId(t.id, taskPrefixes.get(t.id) ?? 1, colour),
-        state(t.state),
-        highlightId(shortId(t.nodeId), nodePrefixes.get(t.nodeId) ?? 1, colour),
-        host,
-        t.projects.length === 0 ? "-" : t.projects.join(","),
-        t.title,
-      ];
-    });
-    for (const line of table(["ID", "STATE", "NODE", "HOST", "PROJECTS", "TITLE"], rows, colour)) console.log(line);
+    if (pt.tasks.length > 0) {
+      const c = palette(colour);
+      const taskPrefixes = uniquePrefixLengths([...pt.tasks.map((t) => t.id), ...pt.archived.map((t) => t.id), ...pt.localRows.keys()]);
+      const nodePrefixes = uniquePrefixLengths(pt.nodes.map((n) => n.nodeId));
+      const state = (s: string) => (s === "running" ? c.green(s) : s === "waiting" ? c.yellow(s) : s === "moving" || s === "receiving" ? c.cyan(s) : s);
+      const rows = pt.tasks.map((t) => {
+        const node = pt.nodes.find((n) => n.nodeId === t.nodeId);
+        const host = node === undefined || node.hostname === shortId(t.nodeId) ? "-" : node.hostname;
+        return [
+          highlightId(t.id, taskPrefixes.get(t.id) ?? 1, colour),
+          state(t.state),
+          highlightId(shortId(t.nodeId), nodePrefixes.get(t.nodeId) ?? 1, colour),
+          host,
+          t.projects.length === 0 ? "-" : t.projects.join(","),
+          t.title,
+        ];
+      });
+      for (const line of table(["ID", "STATE", "NODE", "HOST", "PROJECTS", "TITLE"], rows, colour)) console.log(line);
+    }
+    if (archived) return 0;
+    const counts = new Map<string, number>();
+    for (const t of pt.archived) counts.set(t.nodeId, (counts.get(t.nodeId) ?? 0) + 1);
+    for (const [nodeId, n] of counts) console.log(`${nodeLabel(pt.nodes, nodeId)}: ${n} archived`);
     return 0;
   });
 }
@@ -1992,8 +2015,8 @@ function route(args: string[]): (() => Promise<number>) | null {
       return createTask(parsed.title, parsed.projects, parsed.where, parsed.prompt, loose);
     };
   }
-  if (command === "task" && sub === "list" && (rest.length === 0 || (rest.length === 1 && rest[0] === "--json"))) {
-    return () => taskList(rest.length === 1);
+  if (command === "task" && sub === "list" && rest.every((a) => a === "--json" || a === "--archived") && new Set(rest).size === rest.length) {
+    return () => taskList(rest.includes("--json"), rest.includes("--archived"));
   }
   if (command === "task" && sub === "watch") {
     const ids = rest.filter((a) => a !== "--json");

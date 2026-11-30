@@ -437,7 +437,7 @@ cd ~/src/myproject && bun run ~/src/meddle/src/cli.ts task new "Go on" --project
 bun run src/cli.ts task prompt <task-id> "Find out why test_sync is flaky and fix it"
 bun run src/cli.ts task prompt --no-wait <task-id> "Now add a test for it"   # returns once a turn has taken it
 bun run src/cli.ts task watch <task-id> [--json]   # follows the running turn (or prints the last) to its end
-bun run src/cli.ts task list [--json]   # every task of the pool, with its state and node
+bun run src/cli.ts task list [--archived] [--json]   # the pool's tasks, with their state and node
 bun run src/cli.ts task retry <task-id>   # runs a parked turn again, or carries on an idle task after an interrupt or failure
 bun run src/cli.ts task move <task-id> <node> [--now]   # moves the task to another node
 bun run src/cli.ts task archive <task-id>   # takes an idle task's folder off its node, keeps its log
@@ -497,11 +497,14 @@ cuts the turn short and runs them next. In an empty box, Ctrl+Enter sends the qu
 the task's next turn is not among them; it runs next already. Send now asks Claude Code with a field its SDK does not
 document (`send_now` on an interrupt), which the Claude Code meddle pins takes.
 
-`task list` prints a table of every task of the pool, node by node (this node first), the archived ones after the
-others: `ID`, `STATE`, `NODE`, `HOST`, `PROJECTS` (comma-separated, `-` for none) and `TITLE`; nothing when there are
-none. It reads each online member's tasks over the pool, as the dashboard does; an offline member's are not listed,
-and a line on stderr says how many it had when last heard of (or that a member online did not answer within 10 s).
-`task list --json` prints the same tasks as one JSON array (`[]` for none): each `{"id", "state", "node", "host",
+`task list` prints a table of the pool's live tasks, node by node (this node first): `ID`, `STATE`, `NODE`, `HOST`,
+`PROJECTS` (comma-separated, `-` for none) and `TITLE`; then a line for each node with archived tasks, `<node>: <n>
+archived`; nothing when there are none. `task list --archived` lists the archived ones in the table too, each node's
+after its others. It asks every online member at once over the pool, as the dashboard does, and each member reads its
+tasks at once, so a node costs about one round trip; archived tasks are read as ids alone unless `--archived` (enough
+for a task command to take one's prefix). An offline member's are not listed, and a line on stderr says how many it
+had when last heard of (or that a member online did not answer within 10 s). `task list --json` prints the same tasks
+as one JSON array (`[]` for none), archived ones only with `--archived`: each `{"id", "state", "node", "host",
 "projects", "title"}`, `node` the full node id, `host` null when the node has not sent its hostname, and `projects`
 each `{"id", "name"}`.
 

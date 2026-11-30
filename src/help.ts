@@ -343,15 +343,15 @@ const GROUPS: Group[] = [
       },
       {
         name: "task list",
-        usage: ["task list [--json]"],
-        summary: "Every task of the pool as a table: id, state, node, host, projects and title.",
+        usage: ["task list [--archived] [--json]"],
+        summary: "The pool's tasks as a table: id, state, node, host, projects and title.",
         details:
-          "Node by node (this one first), archived tasks after the others; each id's unique prefix is highlighted, and " +
-          "every task command takes that prefix, from any node. A task is `idle`, " +
-          "`running`, `waiting` (for an approval), `moving`, `receiving` or `archived`. An offline member's tasks cannot " +
-          "be read; a line on stderr says how many it had. --json prints one JSON array instead: each task's id, state, " +
-          "node (its full id), host (null when unknown), projects (each with its id and name) and title. Needs the node " +
-          "running.",
+          "Node by node (this one first); each id's unique prefix is highlighted, and every task command takes that " +
+          "prefix, from any node. A task is `idle`, `running`, `waiting` (for an approval), `moving`, `receiving` or " +
+          "`archived`. Archived tasks are left out: a line per node says how many it has. --archived lists them too, " +
+          "each node's after its others. An offline member's tasks cannot be read; a line on stderr says how many it " +
+          "had. --json prints one JSON array instead: each task's id, state, node (its full id), host (null when " +
+          "unknown), projects (each with its id and name) and title. Needs the node running.",
       },
       {
         name: "task prompt",

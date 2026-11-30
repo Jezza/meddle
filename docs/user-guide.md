@@ -274,7 +274,8 @@ and the first prompt. Without a prompt `task new` creates a task that waits idle
 --no-wait` started) and prints its result. A message
 to a busy task is queued, never refused: Claude takes it at its next step, or runs it next; in the composer,
 Ctrl+Enter sends it now instead, as in Claude Code ([README](../README.md#projects-and-tasks)).
-`meddle task list` lists every task of the pool with its state and node (`--json` for a script).
+`meddle task list` lists the pool's tasks with their state and node, and how many each node has archived
+(`--archived` lists those too, `--json` for a script).
 
 **Attaching files.** Paste a screenshot into the dashboard's composer (or the New task form), drop files on it, or
 pick them with the paperclip. Images up to 5 MiB once base64, 10 MiB of them a prompt, go into the message; every file
