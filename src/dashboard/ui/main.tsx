@@ -37,6 +37,8 @@ addEventListener("online", () => upstream.wake());
 
 const NARROW = "(max-width: 760px)";
 const SIDEBAR_KEY = "meddle.sidebar.hidden";
+/** Whether the sidebar's Archived section is open: the shell holds the archived tasks for it only then. */
+const ARCHIVED_OPEN_KEY = "meddle.sidebar.archived";
 
 function App({ host }: { host: Host }) {
   const [view, setView] = useState<View>(() => viewOf(location.hash));
@@ -70,8 +72,6 @@ function Shell({ host, pool, node, view, notice, connected }: {
   // A node's host was dropped, its backoff ended or it is incompatible: render again, so the views ask anew.
   const [, tick] = useState(0);
   useEffect(() => hosts.onChange(() => tick((n) => n + 1)), [hosts]);
-  const { index, sources } = usePoolIndex(hosts, pool);
-
   const [narrow, setNarrow] = useState(() => matchMedia(NARROW).matches);
   useEffect(() => {
     const media = matchMedia(NARROW);
@@ -87,6 +87,14 @@ function Shell({ host, pool, node, view, notice, connected }: {
     store(SIDEBAR_KEY, !hidden);
     setHidden(!hidden);
   };
+  // Archived tasks are held only where they are read: by the sidebar's Archived section while it shows them, and by a
+  // project's page, whose memory names the task behind each change, archived or not.
+  const [archivedOpen, setArchivedOpen] = useState(() => stored(ARCHIVED_OPEN_KEY));
+  const toggleArchived = () => {
+    store(ARCHIVED_OPEN_KEY, !archivedOpen);
+    setArchivedOpen(!archivedOpen);
+  };
+  const { index, sources } = usePoolIndex(hosts, pool, (open && archivedOpen) || view.name === "project");
   const openTask: Open = (nodeId, id) => { location.hash = hashOf({ name: "task", nodeId, id }); };
 
   return (
@@ -95,7 +103,10 @@ function Shell({ host, pool, node, view, notice, connected }: {
         <RemovedProjects.Provider value={index.removed}>
           {sources}
           <div class={`app${open ? "" : " nav-closed"}${narrow ? " narrow" : ""}`}>
-            {open && <Sidebar pool={pool} index={index} view={view} selfId={selfId} onHide={toggle} onNavigate={() => setDrawer(false)} />}
+            {open && (
+              <Sidebar pool={pool} index={index} view={view} selfId={selfId} onHide={toggle} onNavigate={() => setDrawer(false)}
+                archivedOpen={archivedOpen} onToggleArchived={toggleArchived} />
+            )}
             {narrow && drawer && <div class="scrim" onClick={() => setDrawer(false)} />}
             <main class="pane">
               {notice !== undefined && <p class="error notice">{notice}</p>}

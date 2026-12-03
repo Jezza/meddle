@@ -1310,9 +1310,9 @@ is restored or deleted; the seven-day janitor never touches them. A task whose w
 archived without being asked (see [Taking a task's work](#taking-a-tasks-work)).
 
 An archived task renders read-only from its rows in its view (its thread, no composer and no controls), with Restore
-and Delete as the only actions. The pool view lists the archived tasks of every online node in one "Archived" list,
-each with the node that holds it, with Restore and Delete links. Prompts, moves and the other controls answer
-`task is archived: <id>`.
+and Delete as the only actions. The pool view's "Archived" section shows how many archived tasks the online nodes hold
+and, while it is open, fetches and lists them, each with the node that holds it, with Restore and Delete links.
+Prompts, moves and the other controls answer `task is archived: <id>`.
 
 Only an idle task archives: one with a turn running or waiting, prompts queued, or a move in progress is refused
 (`task is running`, `task has queued prompts`, `task is moving`, …); a refused or failed archive leaves the task idle
@@ -1423,11 +1423,19 @@ Over HTTPS, a phone's browser can install the dashboard as an app (Firefox for A
 icon and window; over plain HTTP it only adds a shortcut. The manifest holds its icons as data URLs, so a browser
 whose icon loader skips the proxy's login still gets them.
 
+The page, its script and its files carry an ETag and are sent as brotli or gzip to a browser that accepts it. The
+script is minified and served at an address named after its content (`/main.<hash>.js`), which the browser keeps, so a
+later open fetches a 304 for the page and nothing for the script. A proxy must pass `Accept-Encoding` and
+`If-None-Match` on (nginx does). The sockets are compressed too (`permessage-deflate`, a window kept per socket) for a
+browser that offers it, which a proxy must pass on as `Sec-WebSocket-Extensions` (nginx does).
+
 The dashboard of any node shows the whole pool. Its sidebar lists the pool's projects, each with the tasks that work
 in it alone and a New task row; then Tasks, the tasks with no project or several (each marked with how many); then
-Archived, collapsed, every online node's archived tasks; and at its foot Nodes, every member with what runs on it and
-its load, or since when it has been offline. A task's row shows its state (a dot: running, waiting on you, idle), how
-many approvals and questions wait on you, how many of its subagents are running (a purple count after its title), and
+Archived, collapsed, with how many archived tasks the online nodes hold, which it fetches and lists while it is open
+(a project's page fetches them too, to name the task behind each change to its memory); and at its foot Nodes, every
+member with what runs on it and its load, or since when it has been offline. A task's row shows its state (a dot:
+running, waiting on you, idle), how many approvals and questions wait on you, how many of its subagents are running
+(a purple count after its title), and
 the node it runs on (`from → to` while it moves); a task queued on its project's train has the train's icon (a
 merge, drawn as jj log draws one) before its title, which opens the train page with the task's row highlighted; its ⋯
 menu (or a right click) accepts it (Accept, first; Unqueue for a queued task), renames it, moves it, archives it, or

@@ -82,6 +82,7 @@ const ui = await Bun.build({
   outdir: join(root, "dist/ui"),
   target: "browser",
   format: "esm",
+  minify: true,
   naming: "main.js",
 });
 if (!ui.success) {

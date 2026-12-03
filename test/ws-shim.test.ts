@@ -1,7 +1,10 @@
 // test/ws-shim.test.ts
 import { test, expect } from "bun:test";
+import { connect } from "node:net";
+import type { ServerWebSocket } from "bun";
 import { createHost, webSocketLink, type Host } from "@earendil-works/chord";
 import { startDashboard } from "../src/dashboard/server";
+import { BunSocketShim } from "../src/dashboard/ws-shim";
 import { NodeObject } from "../src/state/host";
 import { VERSION } from "../src/version";
 import { startPoolNode } from "./pool-helpers";
@@ -61,3 +64,88 @@ function opens(url: string, headers: Record<string, string>): Promise<boolean> {
     socket.addEventListener("close", () => resolve(false));
   });
 }
+
+/**
+ * Opens a raw connection to the dashboard on `port`, asks to upgrade `/ws` with `headers` besides the handshake's own,
+ * and gives back the response's head and the bytes that arrived after it within 300 ms: the node speaks first, its
+ * `hello` frame following the handshake unasked.
+ */
+function upgrade(port: number, headers: Record<string, string> = {}): Promise<{ head: string; frames: Buffer }> {
+  return new Promise((resolve, reject) => {
+    const chunks: Buffer[] = [];
+    const socket = connect(port, "127.0.0.1", () => {
+      const lines = [
+        "GET /ws HTTP/1.1",
+        `Host: 127.0.0.1:${port}`,
+        "Upgrade: websocket",
+        "Connection: Upgrade",
+        "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==",
+        "Sec-WebSocket-Version: 13",
+        ...Object.entries(headers).map(([name, value]) => `${name}: ${value}`),
+      ];
+      socket.write(`${lines.join("\r\n")}\r\n\r\n`);
+    });
+    socket.on("data", (chunk: Buffer) => chunks.push(chunk));
+    socket.on("error", reject);
+    setTimeout(() => {
+      socket.destroy();
+      const all = Buffer.concat(chunks);
+      const end = all.indexOf("\r\n\r\n");
+      if (end < 0) return reject(new Error(`no response head in ${JSON.stringify(all.toString())}`));
+      resolve({ head: all.subarray(0, end).toString(), frames: all.subarray(end + 4) });
+    }, 300);
+  });
+}
+
+/** The `Sec-WebSocket-Extensions` line of a response head, or null. */
+function extensionsLine(head: string): string | null {
+  return head.split("\r\n").find((line) => line.toLowerCase().startsWith("sec-websocket-extensions:")) ?? null;
+}
+
+/** The payload of the server's (unmasked) frame at the start of `frames`. */
+function payload(frames: Buffer): Buffer {
+  const length = frames[1]! & 0x7f;
+  if (length === 126) return frames.subarray(4, 4 + frames.readUInt16BE(2));
+  if (length === 127) return frames.subarray(10, 10 + Number(frames.readBigUInt64BE(2)));
+  return frames.subarray(2, 2 + length);
+}
+
+test("a socket agrees to compression with a window kept across messages", async () => {
+  const dashboard = await startDashboard({ port: 0 }, createHost({ name: "node", self: "node" }));
+  try {
+    const port = Number(new URL(dashboard.url).port);
+    const { head, frames } = await upgrade(port, { "Sec-WebSocket-Extensions": "permessage-deflate; client_max_window_bits" });
+    expect(head).toStartWith("HTTP/1.1 101");
+    const extensions = extensionsLine(head);
+    expect(extensions).toContain("permessage-deflate");
+    expect(extensions).not.toContain("no_context_takeover");
+    expect(frames.length).toBeGreaterThan(0);
+    expect(frames[0]! & 0x40).toBe(0x40);
+  } finally {
+    await dashboard.stop();
+  }
+});
+
+test("a text message goes out compressed, a binary one as it is", () => {
+  const calls: [string | Uint8Array, boolean | undefined][] = [];
+  const fake = { send: (data: string | Uint8Array, compress?: boolean) => calls.push([data, compress]) };
+  const shim = new BunSocketShim(fake as unknown as ServerWebSocket<unknown>);
+  shim.send("x");
+  const bytes = new Uint8Array([1]);
+  shim.send(bytes);
+  expect(calls).toEqual([["x", true], [bytes, false]]);
+});
+
+test("a client that offers no compression gets plain frames", async () => {
+  const dashboard = await startDashboard({ port: 0 }, createHost({ name: "node", self: "node" }));
+  try {
+    const port = Number(new URL(dashboard.url).port);
+    const { head, frames } = await upgrade(port);
+    expect(head).toStartWith("HTTP/1.1 101");
+    expect(extensionsLine(head)).toBeNull();
+    expect(frames[0]).toBe(0x81);
+    expect(payload(frames).toString()).toStartWith(`{"t":"hello"`);
+  } finally {
+    await dashboard.stop();
+  }
+});

@@ -62,6 +62,26 @@ export function uniqueTasks<T extends Pick<TaskEntry, "id" | "archived">>(tasks:
   return [...byId.values()];
 }
 
+/** What a node lists: its live tasks' ids and its archived ones'. */
+export type NodeTaskIds = { taskIds: readonly string[]; archivedIds: readonly string[] };
+
+/**
+ * How many archived tasks the pool lists: each id some node lists as archived, once, unless some node lists it live
+ * (as `uniqueTasks` prefers a live entry). Counted from the ids alone, so the sidebar shows it without holding a single
+ * archived task.
+ */
+export function archivedCount(nodes: Iterable<NodeTaskIds>): number {
+  const live = new Set<string>();
+  const archived = new Set<string>();
+  for (const node of nodes) {
+    for (const id of node.taskIds) live.add(id);
+    for (const id of node.archivedIds) archived.add(id);
+  }
+  let count = 0;
+  for (const id of archived) if (!live.has(id)) count++;
+  return count;
+}
+
 /**
  * Sorts the pool's tasks into the sidebar's groups, each task once (`uniqueTasks`). A project a task names that no
  * online node lists still gets its group, under the task's name for it.

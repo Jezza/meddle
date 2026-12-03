@@ -4,7 +4,7 @@ import { branchLines, listedOnline, mergeProjects, projectChoices, unknownVersio
 import { hashOf, viewOf } from "../src/dashboard/ui/routes";
 import { agentCounts, foldedLine, panelRows, rootOf, toolCount } from "../src/dashboard/ui/agents-model";
 import type { AgentEntry } from "../src/state/contracts";
-import { ago, groupTasks, homeTask, moveChoices, nodeLineText, projectLines, restoreBlocked, uniqueTasks, usageShort, type TaskEntry } from "../src/dashboard/ui/sidebar-model";
+import { ago, archivedCount, groupTasks, homeTask, moveChoices, nodeLineText, projectLines, restoreBlocked, uniqueTasks, usageShort, type TaskEntry } from "../src/dashboard/ui/sidebar-model";
 import { mergeStatus, pausedText, queuedChip, resumeLabel, trainColumns, trainError, trainOffer, type TrainView } from "../src/dashboard/ui/train-model";
 import { highlight, renderMarkdown, renderPrompt } from "../src/dashboard/ui/markdown";
 import { blinded, buildAlert, buildAlerts, draining, failureText, participantLines, timeLeft, waits } from "../src/dashboard/ui/update-model";
@@ -230,6 +230,13 @@ test("uniqueTasks lists a task held by two nodes once, its live entry over its a
   const other = { id: "u", archived: false, nodeId: "a" };
   expect(uniqueTasks([gone, other, live])).toEqual([live, other]);
   expect(uniqueTasks([live, gone])).toEqual([live]);
+});
+
+test("archived tasks are counted from the nodes' ids, each once, a live one never", () => {
+  expect(archivedCount([])).toBe(0);
+  expect(archivedCount([{ taskIds: ["a"], archivedIds: ["b", "c"] }, { taskIds: [], archivedIds: ["c", "d"] }])).toBe(3);
+  // restored on one node while its archive stays on another
+  expect(archivedCount([{ taskIds: ["a"], archivedIds: ["b"] }, { taskIds: ["b"], archivedIds: [] }])).toBe(0);
 });
 
 test("nodeLineText sums a node up for the footer", () => {

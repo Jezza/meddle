@@ -1,9 +1,10 @@
-// The sidebar: projects with their tasks, the tasks with no project or several, the archived tasks (collapsed), and
-// the pool's nodes at the foot. Each project's line opens its train too. Each task row carries its state, what waits on
-// you, how many of its agents run, whether it is queued on its train, and the node it runs on.
+// The sidebar: projects with their tasks, the tasks with no project or several, the archived tasks (collapsed, counted
+// from the nodes' ids; the shell holds them for it only while the section is open), and the pool's nodes at the foot.
+// Each project's line opens its train too. Each task row carries its state, what waits on you, how many of its agents
+// run, whether it is queued on its train, and the node it runs on.
 import { useContext, useState } from "preact/hooks";
 import { shortId } from "../../pool/ids";
-import { store, stored, useAction, useValue } from "./hooks";
+import { useAction, useValue } from "./hooks";
 import { type Anchor, BuildAlerts, deleteTask, MenuItem, MoveMenu, nodeDot, type PoolNode, type PoolRef, Popover, RemovedProjects, RenameInput, RestoreMenu, StateDot } from "./common";
 import { Glyph } from "./icons";
 import { projectChoices } from "./pool-model";
@@ -12,16 +13,18 @@ import { groupTasks, nodeLineText, orderedMembers, restoreBlocked, waitsOnYou } 
 import { type ListedTask, type PoolIndex, queueable } from "./sources";
 import { trainOffer } from "./train-model";
 
-const ARCHIVED_OPEN_KEY = "meddle.sidebar.archived";
-
-export function Sidebar({ pool, index, view, selfId, onHide, onNavigate }: {
+/**
+ * `archivedOpen`: whether the Archived section is open, which the shell keeps, as it holds the archived tasks only
+ * then; `onToggleArchived` opens or closes it.
+ */
+export function Sidebar({ pool, index, view, selfId, onHide, onNavigate, archivedOpen, onToggleArchived }: {
   pool: PoolRef; index: PoolIndex; view: View; selfId: string; onHide(): void; onNavigate(): void;
+  archivedOpen: boolean; onToggleArchived(): void;
 }) {
   const alerts = useContext(BuildAlerts);
   const nodes = useValue(pool.nodes);
   const mixedVersions = useValue(pool.mixedVersions);
   const groups = groupTasks(projectChoices(nodes), index.tasks);
-  const [archivedOpen, setArchivedOpen] = useState(() => stored(ARCHIVED_OPEN_KEY));
   const nameOf = (nodeId: string) => nodes.find((n) => n.nodeId === nodeId)?.hostname ?? shortId(nodeId);
   const isNew = (projectId: string | null) => view.name === "new" && view.projectId === projectId;
   const trainSelected = (projectId: string) => view.name === "train" && view.projectId === projectId;
@@ -65,11 +68,11 @@ export function Sidebar({ pool, index, view, selfId, onHide, onNavigate }: {
         </div>
         {groups.shared.map((t) => row(t, false))}
         <a class={`side-row new${isNew(null) ? " sel" : ""}`} href={hashOf({ name: "new", projectId: null })}>New task</a>
-        {groups.archived.length > 0 && (
+        {index.archivedCount > 0 && (
           <>
-            <button class="side-head toggle" onClick={() => { store(ARCHIVED_OPEN_KEY, !archivedOpen); setArchivedOpen(!archivedOpen); }}>
+            <button class="side-head toggle" onClick={onToggleArchived}>
               <span>{archivedOpen ? "▾" : "▸"} Archived</span>
-              <span class="count">{groups.archived.length}</span>
+              <span class="count">{index.archivedCount}</span>
             </button>
             {archivedOpen && groups.archived.map((t) => row(t, false))}
           </>

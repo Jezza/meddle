@@ -1,6 +1,8 @@
 // The dashboard: the UI page, its script, and a chord link for every browser on /ws, on localhost only (or through a
 // proxy on `MEDDLE_DASHBOARD_ORIGIN`, which forwards to localhost and guards the way in); a browser
-// reaches another node of the pool on /ws/node/<nodeId>, tunnelled over iroh. It also takes a file a browser attaches
+// reaches another node of the pool on /ws/node/<nodeId>, tunnelled over iroh. The page and its files are served from
+// memory with an ETag and compressed (`StaticFile`), and the script also at an address named after its content, which a
+// browser keeps for good. It also takes a file a browser attaches
 // to a prompt (PUT /blobs, answered with the file's hash) and gives one back by hash (GET /blobs/<hash>).
 import { join } from "node:path";
 import type { ServerWebSocket } from "bun";
@@ -13,6 +15,7 @@ import { DASHBOARD_PRINCIPAL, bridgeSocket } from "./tunnel";
 import { BunSocketShim, ShimServer } from "./ws-shim";
 import { embedded } from "../embedded";
 import { ASSETS, inlineManifest } from "./assets";
+import { IMMUTABLE, REVALIDATE, StaticFile } from "./static";
 
 const UI_DIR = join(import.meta.dir, "ui");
 const PREBUILT = join(import.meta.dir, "../../dist/ui/main.js");
@@ -43,6 +46,12 @@ export type Dashboard = { url: string; stop(): Promise<void> };
  * objects on `/ws`, and with `pool`, each online member's objects on `/ws/node/<nodeId>` (this node's own id is `/ws`).
  * With `blobs`, files are taken into its store on `PUT /blobs` and given out on `GET /blobs/<hash>`, fetched from the
  * pool first if this node lacks one; without it there is no `/blobs`.
+ *
+ * The page, its script and `ASSETS` are read once, at start, and each answered with an ETag the browser revalidates
+ * (`REVALIDATE`), so an unchanged one costs a 304. The page names its script at `/main.<hash>.js`, after the script's
+ * content, which the browser keeps without asking (`IMMUTABLE`): a new build's script has another name, and the page
+ * that names it is fetched again when the build changes. `/main.js` still serves the script; another `/main.<x>.js`, a
+ * page's from before a restart, is not found, never the new script under the old name.
  */
 export async function startDashboard(
   cfg: Pick<NodeConfig, "port"> & Partial<Pick<NodeConfig, "dashboardOrigin">>,
@@ -50,10 +59,18 @@ export async function startDashboard(
   pool?: PoolRuntime,
   blobs?: BlobFetcher,
 ): Promise<Dashboard> {
-  const script = await uiScript();
-  const page = uiPage();
+  const encoder = new TextEncoder();
+  const script = new StaticFile(await uiScript(), "text/javascript; charset=utf-8");
+  const scriptPath = `/main.${script.hash}.js`;
+  const html = (await uiPage()).replace(`src="/main.js"`, `src="${scriptPath}"`);
+  const page = new StaticFile(encoder.encode(html), "text/html; charset=utf-8");
   const asset = (name: string) => embedded()?.assets[name] ?? join(UI_DIR, name);
   const manifest = await inlineManifest(asset);
+  const files = new Map<string, StaticFile>();
+  for (const [name, type] of Object.entries(ASSETS)) {
+    const bytes = name === "manifest.webmanifest" ? encoder.encode(manifest) : await Bun.file(asset(name)).bytes();
+    files.set(name, new StaticFile(bytes, type));
+  }
   const sockets = new ShimServer<Request>();
   let port = 0;
   const proxy = cfg.dashboardOrigin ? { origin: cfg.dashboardOrigin, host: new URL(cfg.dashboardOrigin).host } : null;
@@ -65,17 +82,11 @@ export async function startDashboard(
     fetch(request, server) {
       if (!trusted(request, server.port ?? port, proxy)) return forbidden();
       const { pathname, searchParams } = new URL(request.url);
-      if (pathname === "/" || pathname === "/index.html") {
-        return new Response(page, { headers: { "content-type": "text/html; charset=utf-8" } });
-      }
-      if (pathname === "/main.js") {
-        return new Response(script, { headers: { "content-type": "text/javascript; charset=utf-8" } });
-      }
+      if (pathname === "/" || pathname === "/index.html") return page.respond(request, REVALIDATE);
+      if (pathname === "/main.js") return script.respond(request, REVALIDATE);
+      if (pathname === scriptPath) return script.respond(request, IMMUTABLE);
       const name = pathname.slice(1);
-      if (Object.hasOwn(ASSETS, name)) {
-        const body = name === "manifest.webmanifest" ? manifest : Bun.file(asset(name));
-        return new Response(body, { headers: { "content-type": ASSETS[name]! } });
-      }
+      if (Object.hasOwn(ASSETS, name)) return files.get(name)!.respond(request, REVALIDATE);
       if (blobs !== undefined && (pathname === "/blobs" || BLOB.test(pathname))) {
         return guarded(blobRoute(request, pathname, searchParams, blobs));
       }
@@ -96,6 +107,11 @@ export async function startDashboard(
     websocket: {
       // A frame chord sent and Bun dropped would desync the link silently; a closed socket ends it instead.
       closeOnBackpressureLimit: true,
+      // Every hold a browser sends repeats its object's contract, and every snapshot its object's shape: only a window
+      // kept across a socket's messages (a `dedicated` compressor each way; `true` would start each message afresh)
+      // saves those. Bun compresses only what `send` is told to (`BunSocketShim.send`). A client that offers no
+      // `permessage-deflate` gets plain frames.
+      perMessageDeflate: { compress: "dedicated", decompress: "dedicated" },
       open(ws: ServerWebSocket<SocketData>) {
         const shim = new BunSocketShim(ws as ServerWebSocket<unknown>);
         ws.data.shim = shim;
@@ -235,20 +251,23 @@ function isLoopback(url: string, port: number): boolean {
 }
 
 /** The dashboard page: embedded in the single binary, else this checkout's `ui/index.html`. */
-function uiPage(): Blob {
+async function uiPage(): Promise<string> {
   const packed = embedded();
-  return packed !== null ? new Blob([packed.html]) : Bun.file(join(UI_DIR, "index.html"));
+  return packed !== null ? packed.html : await Bun.file(join(UI_DIR, "index.html")).text();
 }
 
-/** The browser bundle: embedded in the single binary, else `dist/ui/main.js` when built ahead, else built from `ui/main.tsx` now. */
-async function uiScript(): Promise<Blob> {
+/**
+ * The browser bundle: embedded in the single binary, else `dist/ui/main.js` when built ahead, else built from
+ * `ui/main.tsx` now, minified as `scripts/build.ts` builds it.
+ */
+async function uiScript(): Promise<Uint8Array> {
   const packed = embedded();
-  if (packed !== null) return new Blob([packed.script]);
+  if (packed !== null) return new TextEncoder().encode(packed.script);
   const prebuilt = Bun.file(PREBUILT);
-  if (await prebuilt.exists()) return prebuilt;
-  const build = await Bun.build({ entrypoints: [join(UI_DIR, "main.tsx")], target: "browser", format: "esm" });
+  if (await prebuilt.exists()) return prebuilt.bytes();
+  const build = await Bun.build({ entrypoints: [join(UI_DIR, "main.tsx")], target: "browser", format: "esm", minify: true });
   if (!build.success) throw new AggregateError(build.logs, "building the dashboard UI failed");
   const output = build.outputs.find((o) => o.kind === "entry-point");
   if (output === undefined) throw new Error("building the dashboard UI produced no entry point");
-  return output;
+  return new Uint8Array(await output.arrayBuffer());
 }

@@ -16,8 +16,12 @@ export class BunSocketShim implements WebSocketLike {
     return this.socket.readyState;
   }
 
+  /**
+   * Sends a text message compressed, when the socket agreed to `permessage-deflate` (Bun compresses only what it is told
+   * to), and a binary one as it is: that is a frame chord deflated already (`Packed`), which would not shrink again.
+   */
   send(data: string | Uint8Array): void {
-    this.socket.send(data);
+    this.socket.send(data, typeof data === "string");
   }
 
   close(code?: number, reason?: string): void {

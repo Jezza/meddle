@@ -1,11 +1,12 @@
-// Gathers what the sidebar lists from every online node: its `NodeObject` (metrics, notifications) and each of its
-// tasks, live and archived. The sources render nothing; they report up while their objects are reachable.
+// Gathers what the sidebar lists from every online node: its `NodeObject` (metrics, notifications), each of its live
+// tasks, and its archived ones only when asked (the sidebar's Archived section is open, or a project's page is),
+// counted from their ids until then. The sources render nothing; they report up while their objects are reachable.
 import type { Host, Readable, Ref } from "@earendil-works/chord";
 import { useCallback, useEffect, useState } from "preact/hooks";
 import { NodeObject, type ProjectObject, RemovedProjectsObject, TaskObject } from "../../state/contracts";
 import { type Hosts, useObject, useValue } from "./hooks";
 import type { PoolRef, TaskRef } from "./common";
-import type { TaskEntry } from "./sidebar-model";
+import { archivedCount, type NodeTaskIds, type TaskEntry } from "./sidebar-model";
 
 export type NodeRef = Ref<typeof NodeObject>;
 export type ProjectRef = Ref<typeof ProjectObject>;
@@ -18,6 +19,8 @@ export type PoolIndex = {
   nodes: ReadonlyMap<string, NodeRef>;
   /** Ids of the projects removed from the pool, as this node lists them: none from a node of an older meddle. */
   removed: ReadonlySet<string>;
+  /** How many archived tasks the reachable nodes list (`archivedCount`), whether or not `tasks` holds them. */
+  archivedCount: number;
 };
 
 type Report<T> = (key: string, value: T | null) => void;
@@ -34,25 +37,34 @@ function useReports<T>(): [ReadonlyMap<string, T>, Report<T>] {
   return [map, report];
 }
 
-/** Every online node's tasks and `NodeObject`, and the sources gathering them (to render somewhere). */
-export function usePoolIndex(hosts: Hosts, pool: PoolRef): { index: PoolIndex; sources: preact.JSX.Element } {
+/**
+ * Every online node's live tasks and `NodeObject`, and the sources gathering them (to render somewhere). `archived`:
+ * whether to hold the nodes' archived tasks too (the sidebar's Archived section is open, or a project's page is, whose
+ * memory names them). Each is a hold of its own, contract and all, and a pool collects far more archived tasks than
+ * live ones: holding them only on request keeps opening the dashboard light.
+ */
+export function usePoolIndex(hosts: Hosts, pool: PoolRef, archived: boolean): { index: PoolIndex; sources: preact.JSX.Element } {
   const nodes = useValue(pool.nodes);
   const online = nodes.filter((n) => n.nodeId === hosts.selfId || (n.status === "member" && n.online));
   const [tasks, reportTask] = useReports<ListedTask>();
   const [nodeRefs, reportNode] = useReports<NodeRef>();
+  const [nodeIds, reportIds] = useReports<NodeTaskIds>();
   const [removed, setRemoved] = useState<ReadonlySet<string>>(() => new Set());
   const live = new Set(online.map((n) => n.nodeId));
   const index: PoolIndex = {
     tasks: [...tasks.values()].filter((t) => live.has(t.nodeId)),
     nodes: new Map([...nodeRefs].filter(([id]) => live.has(id))),
     removed,
+    archivedCount: archivedCount([...nodeIds].filter(([id]) => live.has(id)).map(([, ids]) => ids)),
   };
   const sources = (
     <>
       <RemovedSource host={hosts.selfHost} report={setRemoved} />
       {online.map((row) => {
         const host = hosts.for(row.nodeId);
-        return host === undefined ? null : <NodeSource key={row.nodeId} host={host} nodeId={row.nodeId} reportNode={reportNode} reportTask={reportTask} />;
+        return host === undefined ? null : (
+          <NodeSource key={row.nodeId} host={host} nodeId={row.nodeId} archived={archived} reportNode={reportNode} reportIds={reportIds} reportTask={reportTask} />
+        );
       })}
     </>
   );
@@ -74,24 +86,31 @@ function RemovedSourceLoaded({ removed, report }: { removed: Extract<Ref<typeof 
   return null;
 }
 
-function NodeSource({ host, nodeId, reportNode, reportTask }: { host: Host; nodeId: string; reportNode: Report<NodeRef>; reportTask: Report<ListedTask> }) {
-  const node = useObject(host, NodeObject, {});
-  return node.ref === undefined ? null : <NodeSourceLoaded host={host} node={node.ref} nodeId={nodeId} reportNode={reportNode} reportTask={reportTask} />;
+type NodeSourceProps = {
+  host: Host; nodeId: string; archived: boolean; reportNode: Report<NodeRef>; reportIds: Report<NodeTaskIds>; reportTask: Report<ListedTask>;
+};
+
+function NodeSource(props: NodeSourceProps) {
+  const node = useObject(props.host, NodeObject, {});
+  return node.ref === undefined ? null : <NodeSourceLoaded {...props} node={node.ref} />;
 }
 
-function NodeSourceLoaded({ host, node, nodeId, reportNode, reportTask }: {
-  host: Host; node: NodeRef; nodeId: string; reportNode: Report<NodeRef>; reportTask: Report<ListedTask>;
-}) {
+/** Reports the node and the ids of its tasks, and holds each of its live tasks, and its archived ones while `archived`. */
+function NodeSourceLoaded({ host, node, nodeId, archived, reportNode, reportIds, reportTask }: NodeSourceProps & { node: NodeRef }) {
   const taskIds = useValue(node.taskIds);
   const archivedIds = useValue(node.archivedIds);
   useEffect(() => {
     reportNode(nodeId, node);
     return () => reportNode(nodeId, null);
   }, [node, nodeId, reportNode]);
+  useEffect(() => {
+    reportIds(nodeId, { taskIds, archivedIds });
+    return () => reportIds(nodeId, null);
+  }, [taskIds, archivedIds, nodeId, reportIds]);
   return (
     <>
       {taskIds.map((id) => <TaskSource key={id} host={host} nodeId={nodeId} id={id} archived={false} report={reportTask} />)}
-      {archivedIds.map((id) => <TaskSource key={`archived/${id}`} host={host} nodeId={nodeId} id={id} archived report={reportTask} />)}
+      {archived && archivedIds.map((id) => <TaskSource key={`archived/${id}`} host={host} nodeId={nodeId} id={id} archived report={reportTask} />)}
     </>
   );
 }
