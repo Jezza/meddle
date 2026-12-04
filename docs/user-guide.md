@@ -182,8 +182,9 @@ The task's work is its line, which a checkout's fetch shows as the read-only boo
 `meddle/task/<task id>/myproject@meddle`; it moves as the agent works. To take the work, accept the task:
 `meddle task accept <task id>` (or Accept in the task's view in the dashboard) queues it on the project's merge train,
 which has its revisions described, checks it together with any other task you accepted, and moves `main` to the result.
-`meddle train` shows the queue, and your checkout sees `main` move on its next `jj git fetch --remote meddle`. You can
-take the work yourself instead: fetch, review, then fast-forward your branch onto the line and push it:
+`meddle train` shows the queue, and your checkout sees `main` move on its next `jj git fetch --remote meddle`. With
+`--continue --then <prompt>` the task stays open once its work lands, and is sent that prompt then. You can take the
+work yourself instead: fetch, review, then fast-forward your branch onto the line and push it:
 
 ```sh
 jj git fetch --remote meddle

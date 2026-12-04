@@ -16,9 +16,16 @@ const DECLINE =
  * `ready` with the commands that run its tests. `prompt` is the `describe.prompt` setting; for `keep` and `none` it is
  * asked only when the task has undescribed or conflicted revisions of its own (`describe`). The conflicted ones
  * (`conflicted`, change ids) are named where no rebase is asked (`squash-here`, `keep`, `none`). A blamed task's turn opens with the merge agent's `report`.
+ * A task that continues after landing (`after`) is told so at the end: what it will be sent then, or that it may leave
+ * itself a prompt through `ready`'s `then`.
  */
 export function preparePrompt(
-  p: { main: string; rewrite: Rewrite; describe: boolean; conflicted: string[]; report?: string }, prompt: string,
+  p: {
+    main: string; rewrite: Rewrite; describe: boolean; conflicted: string[]; report?: string;
+    /** Set for a task that continues after landing: what it will be sent then, null for nothing yet. */
+    after?: { then: string | null };
+  },
+  prompt: string,
 ): string {
   const tests = "run the tests your change affects (not the full suite)";
   const ready = "Then call ready with the commands that run those tests.";
@@ -39,7 +46,12 @@ export function preparePrompt(
     const describe = p.describe ? `${conflicts}${prompt} ` : "";
     body = `${lead} ${describe}Run the tests your change affects (not the full suite), then call ready with the commands that run them.`;
   }
-  const turn = `Before your work lands on main: ${body} ${DECLINE}`;
+  const continues = p.after === undefined
+    ? ""
+    : p.after.then === null
+    ? " Your task continues after its work lands. Pass then to ready with what to do next, if anything is left."
+    : ` Once your work lands you will be sent: ${p.after.then}`;
+  const turn = `Before your work lands on main: ${body} ${DECLINE}${continues}`;
   if (p.report === undefined) return turn;
   return `The merge agent that checked your work together with other tasks on main reported: ${p.report}\n\n${turn}`;
 }

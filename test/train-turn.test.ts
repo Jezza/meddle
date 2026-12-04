@@ -182,6 +182,50 @@ test("the tools record their calls, and a train turn's outcome is read from what
   expect(trainOutcome([...start, { type: "result", subtype: "error_during_execution", is_error: true }, { ...fault, rerun: false }])).toEqual({ kind: "failed", reason: "token work exhausted; no other token" });
 });
 
+test("ready leaves the agent's note for after landing, and says what became of it", async () => {
+  const answers = {
+    kept: "Ready. You will be sent that once your work has landed. End your turn.",
+    yours: "Ready. Your note was not kept: a prompt was already given for after landing. End your turn.",
+    none: "Ready. Your note was not kept: your task does not continue after landing. End your turn.",
+  } as const;
+  for (const [answer, text] of Object.entries(answers) as Array<[keyof typeof answers, string]>) {
+    const recorded: MeddleEvent[] = [];
+    const left: string[] = [];
+    const ready = trainToolList("describe", (e) => { recorded.push(e); }, (t) => { left.push(t); return answer; })
+      .find((t) => t.name === "ready")!;
+    const said = await ready.handler({ tests: ["bun test test/a.test.ts"], then: "deploy" }, {});
+    expect(said.content).toEqual([{ type: "text", text }]);
+    expect(left).toEqual(["deploy"]);
+    expect(recorded).toEqual([{ type: "meddle", subtype: "train_ready", tests: ["bun test test/a.test.ts"] }]);
+  }
+  // Without a note, as before: nothing is left.
+  const recorded: MeddleEvent[] = [];
+  const left: string[] = [];
+  const ready = trainToolList("describe", (e) => { recorded.push(e); }, (t) => { left.push(t); return "kept"; })
+    .find((t) => t.name === "ready")!;
+  expect((await ready.handler({ tests: ["bun test test/a.test.ts"] }, {})).content).toEqual([{ type: "text", text: "Ready. End your turn." }]);
+  expect(left).toEqual([]);
+  expect(recorded).toEqual([{ type: "meddle", subtype: "train_ready", tests: ["bun test test/a.test.ts"] }]);
+  // The field, as the agent reads it.
+  const shape = ready.inputSchema as Record<string, { description?: string }>;
+  expect(shape.then?.description).toBe(
+    "What to do once your work has landed, if anything is left: you are sent this then. Only for a task that continues after landing.",
+  );
+});
+
+test("a task that continues after landing is told so in its prepare prompt, with what it will be sent", () => {
+  const base = { main: "abc", rewrite: "squash" as const, describe: true, conflicted: [] as string[] };
+  const plain = preparePrompt(base, DESCRIBE_PROMPT);
+  expect(preparePrompt({ ...base, after: { then: null } }, DESCRIBE_PROMPT)).toBe(
+    `${plain} Your task continues after its work lands. Pass then to ready with what to do next, if anything is left.`,
+  );
+  expect(preparePrompt({ ...base, after: { then: "deploy" } }, DESCRIBE_PROMPT)).toBe(`${plain} Once your work lands you will be sent: deploy`);
+  const blamed = { ...base, report: "test four fails" };
+  expect(preparePrompt({ ...blamed, after: { then: "deploy" } }, DESCRIBE_PROMPT)).toBe(
+    `${preparePrompt(blamed, DESCRIBE_PROMPT)} Once your work lands you will be sent: deploy`,
+  );
+});
+
 /** Gives the task work to land: a file in its workspace, written to the line's row. */
 async function withWork(node: GitPoolNode, taskId: string): Promise<void> {
   await writeFile(join(paths(node.cfg).task(taskId), "a", "work"), "a\n");
@@ -259,6 +303,28 @@ async function acceptedTask(A: GitPoolNode) {
   };
   return { m, queuedAt, left, decline };
 }
+
+test("a prepare turn's ready leaves its note on a task accepted to continue, as the agent's", async () => {
+  const { nodes, close } = await queueNodes(1);
+  const A = nodes[0]!;
+  try {
+    const m = await createTask(A, { title: "t", projectIds: [A.project.id] });
+    await withWork(A, m.id);
+    await A.runner.accept(m.id, { continue: true });
+    let tools: SdkMcpToolDefinition<any>[] | undefined;
+    A.hooks.trainTools = (id, wired) => { if (id === m.id) tools = wired; };
+    expect(await A.runner.trainTurn(m.id, "describe", prepare("0123abcd"))).toEqual({ kind: "done" });
+
+    // The tool its turn was given is bound to the task.
+    const ready = tools!.find((t) => t.name === "ready")!;
+    const said = await ready.handler({ tests: ["bun test test/a.test.ts"], then: "deploy" }, {});
+    expect(said.content).toEqual([{ type: "text", text: "Ready. You will be sent that once your work has landed. End your turn." }]);
+    expect(A.runner.queue(m.id)?.then).toEqual({ text: "deploy", attachments: [], by: "agent" });
+    expect(listLineRows(A.db, A.project.id, m.id)[0]).toMatchObject({ continues: true, then: { text: "deploy", by: "agent" } });
+  } finally {
+    await close();
+  }
+}, 60_000);
 
 test("a decline takes the task off its queue as it is logged, with no call waiting; asked again, the train hears it and prompts no one", async () => {
   const { nodes, close } = await queueNodes(1, { nodes: [{ extraEnv: { MEDDLE_FIXTURE_RESULTS_MS: "3000" } }] });

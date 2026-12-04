@@ -1,11 +1,17 @@
 // test/train-cli.test.ts — what the CLI says and takes of a train: `trainText`, the arguments of `train`, the project it
-// names, and telling a holder of an older meddle by what chord answers.
+// names, telling a holder of an older meddle by what chord answers, and `task accept`'s `--continue --then`.
 import { expect, test } from "bun:test";
+import { writeFile } from "node:fs/promises";
 import { ChordError, createHost, hostNamed, memoryLinkPair, method, remote } from "@earendil-works/chord";
 import { Type } from "typebox";
+import { paths } from "../src/config";
+import { startDashboard } from "../src/dashboard/server";
 import type { PoolProject } from "../src/pool/projects";
+import type { NodeSummary } from "../src/pool/store";
 import { olderHolder, trainArgs, trainProjectChoice, trainText } from "../src/train/surface";
-import type { TrainState } from "../src/train/train";
+import { pauseTrain, type TrainState } from "../src/train/train";
+import { createTask, meddle } from "./helpers";
+import { peerReady, twoPoolNodes, type GitPoolNode } from "./pool-helpers";
 
 const titles = new Map([
   ["t1", "Add a.txt"], ["t2", "Add b.txt"], ["t3", "Add c.txt"], ["m1", "Merge Add a.txt, Add b.txt"],
@@ -151,3 +157,63 @@ test("a holder of an older meddle is told by what chord answers: it binds a memb
   expect(olderHolder(new ChordError("contract_mismatch", "meddle.task: provider version 2, consumer version 1, no accepts adapter"))).toBe(false);
   expect(olderHolder(null)).toBe(false);
 });
+
+/** Gives the task work to land: a file in its workspace, written to the line's row. */
+async function withWork(node: GitPoolNode, taskId: string): Promise<void> {
+  await writeFile(`${paths(node.cfg).task(taskId)}/${node.project.name}/work`, "work\n");
+  await node.runner.writeTaskLines(taskId);
+}
+
+test("task accept --continue --then queues each task with the prompt it is sent once its work has landed", async () => {
+  const { acceptDashboardStreams } = await import("../src/dashboard/tunnel");
+  const { A, B, close } = await twoPoolNodes();
+  for (const n of [A, B]) pauseTrain(n.db, n.project.id, "held by the test");
+  const dashboard = await startDashboard({ ...A.cfg, port: 0 }, A.host, A.pool);
+  // As `serve` does: B serves its objects to members' dashboards (and so to A's CLI) over the pool.
+  const stopTunnels = acceptDashboardStreams(B.net, B.host, (id) => B.store.isMember(id));
+  try {
+    await peerReady(A, B);
+    const env = { HOME: A.home, MEDDLE_DATA_DIR: A.cfg.dataDir, MEDDLE_PORT: new URL(dashboard.url).port };
+    const run = (...args: string[]) => meddle(args, env);
+    const one = await createTask(A, { title: "Add a.txt", projectIds: [A.project.id] });
+    const two = await createTask(A, { title: "Add b.txt", projectIds: [A.project.id] });
+    const onB = await createTask(B, { title: "Add c.txt", projectIds: [B.project.id] });
+    for (const id of [one.id, two.id]) await withWork(A, id);
+    await withWork(B, onB.id);
+
+    expect(await run("task", "accept", "--continue", "--then", "next", one.id, two.id.slice(0, 8))).toEqual({
+      stdout: `queued ${one.id} on a's train\nqueued ${two.id} on a's train\n`, stderr: "", code: 0,
+    });
+    for (const id of [one.id, two.id]) {
+      expect(A.runner.queue(id)).toMatchObject({ then: { text: "next", attachments: [], by: "user" } });
+      expect(A.runner.queue(id)).not.toBeNull();
+    }
+
+    // Without --continue it is refused before anything is asked of a node; malformed, it is a usage error.
+    const unqueued = await run("task", "accept", "--then", "next", onB.id);
+    expect(unqueued).toEqual({ stdout: "", stderr: "meddle: --then needs --continue\n", code: 2 });
+    for (const bad of [["--continue", "--then"], ["--continue", "--then", "next"], ["--continue", onB.id, "--then", "x"], ["--then", "x"]]) {
+      const out = await run("task", "accept", ...bad);
+      expect({ bad, code: out.code, stdout: out.stdout }).toEqual({ bad, code: 2, stdout: "" });
+      expect(out.stderr).toStartWith("usage: meddle task accept [--continue [--then <prompt>]] <task-id>...\n");
+    }
+    expect(B.runner.queue(onB.id)).toBeNull();
+
+    // A holder whose summary does not say it takes a prompt with Accept & continue is an older meddle: it would drop it.
+    const row = A.store.row(B.id)!;
+    expect(row.summary!.acceptThen).toBe(true);
+    const { acceptThen: _, ...older } = row.summary!;
+    A.store.seen(B.id, "9999-01-01T00:00:00.000Z", older as NodeSummary, row.lastAddr);
+    expect(await run("task", "accept", "--continue", "--then", "next", onB.id)).toEqual({
+      stdout: "", stderr: `meddle: ${row.summary!.hostname} runs an older meddle\n`, code: 1,
+    });
+    expect(B.runner.queue(onB.id)).toBeNull();
+    // `--continue` alone it still takes.
+    expect(await run("task", "accept", "--continue", onB.id)).toEqual({ stdout: `queued ${onB.id} on a's train\n`, stderr: "", code: 0 });
+    expect(B.runner.queue(onB.id)).toMatchObject({ then: null });
+  } finally {
+    stopTunnels();
+    await dashboard.stop();
+    await close();
+  }
+}, 60_000);

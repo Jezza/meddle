@@ -34,7 +34,10 @@ import type { StreamReader } from "../pool/frames";
 import { getProject, listProjects, type Project } from "../projects/project";
 import { defaultBranchCommit } from "../projects/starts";
 import { awaitLine, holdLineRows, reclaimLineRows, releaseLineRows, writeLineRows } from "../projects/lines";
-import { branchChanges, lineChanges, listLineRows, mergeLineRows, setQueued, writeLineRow, type LineRow, type LineRowIn } from "../pool/rows";
+import {
+  branchChanges, lineChanges, listLineRows, mergeLineRows, setQueued, setThen, writeLineRow, type LineRow, type LineRowIn,
+  type Then,
+} from "../pool/rows";
 import { withProjectLocks } from "../projects/locks";
 import { ensureServiceRepo, type ReplicaDeps } from "../projects/replicas";
 import { place, placementCandidates } from "../pool/placement";
@@ -81,10 +84,13 @@ export type TaskState = "idle" | "running" | "waiting" | "receiving" | "moving" 
  * `freshAfter` (the first turn of a task received from another node, and every train turn): the cut-off check looks
  * only at events after this seq, so a turn the sender ended (by moving the task), or one before the train's, is never
  * taken for one this node must carry on. `train`: a turn of the merge train's (`trainTurn`), run in `auto` with
- * meddle's train tools, its prompt logged as meddle's; what it logged after `freshAfter` says how it went.
+ * meddle's train tools, its prompt logged as meddle's; what it logged after `freshAfter` says how it went. `landed`: a
+ * turn of the prompt kept for after the task's work landed, on `branch` at `commit` (`#continueOnBranch`): Claude Code
+ * is told so before the prompt (`landedNote`), and `by` says whose the prompt is, the agent's logged as meddle's.
  */
 export type TurnInput = {
   taskId: string; prompt: string; attachments?: Attachment[]; freshAfter?: number; train?: { kind: TrainTurnKind };
+  landed?: { branch: string; commit: string; by: Then["by"] };
   /**
    * Messages from other tasks' agents, written into the turn's Claude Code through its socket. With them, an empty
    * `prompt` with no attachments is none: the turn is the messages' alone, and Claude Code starts it as it takes them.
@@ -164,8 +170,19 @@ export class TurnsHeld extends Error {
 /** A move of a task in progress here: where to, the step it is at, and the error that is failing it (if any). */
 export type MoveState = { to: string; phase: string; error: string | null };
 
-/** A task queued on its project's train: when the user accepted it, and the project's id. */
-export type TaskQueue = { queuedAt: string; project: string };
+/**
+ * A task queued on its project's train: when the user accepted it, the project's id, and what it is sent once its work
+ * has landed (`then`, null for nothing; only a task accepted to continue has one).
+ */
+export type TaskQueue = { queuedAt: string; project: string; then: Then | null };
+
+/** A prompt given with an accept for after the work lands (`accept`'s `then`): its text, and attachments (or none). */
+type GivenThen = { text: string; attachments?: Attachment[] };
+
+/** What Claude Code is told, before the prompt kept for after the task's work landed, of where it landed. */
+export function landedNote(branch: string, commit: string): string {
+  return `Your work landed on ${branch} at ${commit.slice(0, 12)}; your workspace is a new change on it.`;
+}
 
 /**
  * How a task stands for the merge train on its holder (`trainStatus`): `idle`, a train turn could start on it now;
@@ -446,9 +463,10 @@ export class TaskRunner {
   }
 
   /**
-   * Sets what a pool update holds here. Lifting the hold on turns starts each idle task's queued prompts; lifting the
-   * one on work checks again whether each task's work is accepted (an accepted task is archived then). Turns the
-   * Harness holds (cut off by a restart) resume when the caller resumes the Harness.
+   * Sets what a pool update holds here. Lifting the hold on turns starts each idle task's queued prompts; lifting
+   * either hold checks again whether each task's work is accepted (an accepted task is archived then, or continues: one
+   * with a prompt kept for after landing waits for turns too). Turns the Harness holds (cut off by a restart) resume
+   * when the caller resumes the Harness.
    */
   setHolds(holds: RunnerHolds): void {
     const was = this.#holds;
@@ -460,7 +478,8 @@ export class TaskRunner {
         });
       }
     }
-    if (was.work !== null && holds.work === null) for (const row of listLiveTasks(this.#db)) this.#checkAcceptance(row.id);
+    const lifted = (was.work !== null && holds.work === null) || (was.turns !== null && holds.turns === null);
+    if (lifted) for (const row of listLiveTasks(this.#db)) this.#checkAcceptance(row.id);
     notify(this.#holdsListeners, (cb) => cb({ ...this.#holds }));
   }
 
@@ -1438,7 +1457,13 @@ export class TaskRunner {
       // Claude Code is given the task's attachments folder as an additional directory, so it exists for every turn.
       const attachmentsDir = paths(this.#cfg).taskAttachments(taskId);
       await mkdir(attachmentsDir, { recursive: true });
-      const content = prompt === undefined ? undefined : await promptContent(this.blobs.store, attachmentsDir, prompt);
+      // The prompt kept for after landing goes with where the work landed; the log holds the prompt alone.
+      const landed = carryOn ? undefined : input.landed;
+      const note = landed === undefined ? "" : landedNote(landed.branch, landed.commit);
+      const sent = prompt === undefined || landed === undefined
+        ? prompt
+        : { ...prompt, text: prompt.text.trim() === "" ? note : `${note}\n\n${prompt.text}` };
+      const content = sent === undefined ? undefined : await promptContent(this.blobs.store, attachmentsDir, sent);
       const queue = new InputQueue();
       const inbox = this.#inboxFor(taskId);
       const own = new Set(toWrite.map((m) => inbox.push(m)));
@@ -1451,7 +1476,9 @@ export class TaskRunner {
         ...(prompt === undefined ? {} : { prompt, content: content! }),
         inbox,
         ...(train === undefined ? {} : { train: { kind: train, after: input.freshAfter ?? 0 } }),
-        ...(carryOn || train !== undefined || prompt === undefined ? {} : { origin: HUMAN }), // a train turn's prompt is meddle's too
+        ...(landed?.by === "agent" ? { then: true } : {}),
+        // A train turn's prompt is meddle's too, and so is the one the agent left for after landing.
+        ...(carryOn || train !== undefined || prompt === undefined || landed?.by === "agent" ? {} : { origin: HUMAN }),
         db: this.#db,
         approvals: this.approvals,
         queue,
@@ -2643,11 +2670,13 @@ export class TaskRunner {
    * Has task `taskId`, whose work is accepted and on its default branch (`#landings`), continue rather than be archived
    * (Accept & continue: a project's own line row `continues`). On the task's prompt chain, so that a prompt sent
    * meanwhile waits for it, and under its key; only while it is still idle with nothing queued, no turn of it in the
-   * Harness and no pool update holding work, and its work still accepted and landed once its lines are written as they
-   * are now. Each such project's workspace then starts a new change on the branch's commit (`jj new`), which becomes the
-   * project's base, the manifest's and its own line row's: the task has no work again, and is no longer accepted. The
-   * task leaves the queue, a `landed` event tells where each project's work landed, and then the lines are written
-   * there. Returns whether it did. One that stops after `jj new` is done again by the next check: the line row still
+   * Harness and no pool update holding work (nor turns, when it has a prompt kept for after landing), and its work
+   * still accepted and landed once its lines are written as they are now. Each such project's workspace then starts a
+   * new change on the branch's commit (`jj new`), which becomes the project's base, the manifest's and its own line
+   * row's: the task has no work again, and is no longer accepted. The task leaves the queue, a `landed` event tells
+   * where each project's work landed, and then the lines are written there. The prompt its line row kept (`then`), read
+   * before it left the queue, is then sent as its next prompt (`#sendThen`), even when that write failed: its work did
+   * land. Returns whether it did. One that stops after `jj new` is done again by the next check: the line row still
    * names the landed work.
    */
   async #continueOnBranch(taskId: string): Promise<boolean> {
@@ -2657,6 +2686,9 @@ export class TaskRunner {
       const ready = (): TaskRow | null => {
         const row = getTask(this.#db, taskId);
         if (row === null || this.#archiving.has(taskId) || this.#closed || this.#holds.work !== null) return null;
+        // Its kept prompt starts a turn as it continues: not while no turn may start (the hold's lifting checks again).
+        const keeps = projectsOf(row).some((p) => (this.#ownLine(taskId, p)?.then ?? null) !== null);
+        if (this.#holds.turns !== null && keeps) return null;
         try {
           this.#refuseArchive(row);
         } catch {
@@ -2684,16 +2716,44 @@ export class TaskRunner {
       // Nothing is awaited from here until the lines are written: the base, the queue and the event go together.
       updateTask(this.#db, taskId, { manifest: JSON.stringify(next) });
       notify(this.#manifestListeners, (cb) => cb(taskId, next));
-      for (const { p, commit } of landed) {
-        const line = this.#ownLine(taskId, p);
-        if (line !== null) writeLineRow(this.#db, { ...line, base: [commit] });
+      let kept: { then: Then; landing: Landing } | null = null;
+      for (const landing of landed) {
+        const line = this.#ownLine(taskId, landing.p);
+        if (line === null) continue;
+        writeLineRow(this.#db, { ...line, base: [landing.commit] });
+        // Read before the queue is left, which clears it.
+        if (kept === null && line.then !== null) kept = { then: line.then, landing };
       }
       this.#leaveQueue(taskId, UNQUEUED_LANDED);
       for (const { branch, commit } of landed) this.#record(taskId, { type: "meddle", subtype: "landed", branch, commit });
       this.#log(`meddle: accept: ${taskId}'s work landed; it continues on ${landed.map((l) => `${l.branch} at ${l.commit.slice(0, 12)}`).join(", ")}`);
-      await this.#writeLinesNext(taskId);
+      // Reserved before the next await, so that no other turn starts ahead of the kept prompt's.
+      if (kept !== null) this.#pending.add(taskId);
+      try {
+        await this.#writeLinesNext(taskId);
+      } finally {
+        if (kept !== null) await this.#sendThen(taskId, kept.then, kept.landing);
+      }
       return true;
     }));
+  }
+
+  /**
+   * Starts task `taskId`'s turn of `then`, the prompt kept for after its work landed (`landing`), which the caller has
+   * reserved in `#pending`: Claude Code is told where the work landed before the prompt; yours is logged as written,
+   * the agent's as meddle's `then`. It is no input of the user's that runs in the task (`#inputRuns`): the task has
+   * left the queue as it landed.
+   */
+  async #sendThen(taskId: string, then: Then, landing: Landing): Promise<void> {
+    try {
+      await this.#createTurn({
+        taskId, prompt: then.text, attachments: then.attachments,
+        landed: { branch: landing.branch, commit: landing.commit, by: then.by },
+      });
+    } catch (err) {
+      this.#pending.delete(taskId);
+      throw err;
+    }
   }
 
   /**
@@ -2745,8 +2805,12 @@ export class TaskRunner {
    * Accepts task `taskId`: queues it on its project's train by recording on the task's own line row, which this node
    * holds, when (`setQueued`), so the queue replicates and moves with the task. An idle or a running task can be
    * accepted; a running one stays queued when its turn ends. Accepting a queued task changes nothing. With `continue`,
-   * the row also says that the task continues once its work lands, rather than being archived (`#continueOnBranch`).
+   * the row also says that the task continues once its work lands, rather than being archived (`#continueOnBranch`);
+   * with `then` too, the prompt (its text and attachments, yours: `by` `user`) the task is sent once its work has
+   * landed, kept on the row with the queue and gone with it. A `then` with a blank text and no attachments is none.
    * Refused:
+   * - `then` without `continue`: `then needs continue`;
+   * - an attachment of `then`, as `prompt` refuses one;
    * - while the task is not live here, or is moving or being archived (the state's own message);
    * - a merge task: `a merge task lands with its train`;
    * - work in several projects: `accept handles one project for now; push to land the rest`;
@@ -2757,13 +2821,26 @@ export class TaskRunner {
    * One at a time with the task's prompts (their chain), so that a prompt sent just before is waiting or has run, and
    * one sent just after unqueues it.
    */
-  accept(taskId: string, options: { continue?: boolean } = {}): Promise<void> {
-    return serialised(`prompt\0${taskId}`, () => this.#accept(taskId, options.continue ?? false));
+  accept(taskId: string, options: { continue?: boolean; then?: GivenThen } = {}): Promise<void> {
+    const continues = options.continue ?? false;
+    const given = options.then;
+    const blank = given !== undefined && given.text.trim() === "" && (given.attachments ?? []).length === 0;
+    const then = given === undefined || blank ? null : given;
+    if (then !== null && !continues) return Promise.reject(new Error("then needs continue"));
+    return serialised(`prompt\0${taskId}`, () => this.#accept(taskId, continues, then));
   }
 
-  async #accept(taskId: string, continues: boolean): Promise<void> {
+  async #accept(taskId: string, continues: boolean, given: GivenThen | null): Promise<void> {
     const deps = this.#replicaDeps();
     if (deps === null) throw new Error("this node has no pool");
+    let then: Then | null = null;
+    if (given !== null) {
+      const attachments = given.attachments ?? [];
+      await this.#ensureAttachments(attachments);
+      // As a prompt's: whatever else a caller put on an attachment is not kept.
+      const refs = attachments.map(({ hash, name, type, size }) => ({ hash, name, type, size }));
+      then = { text: given.text, attachments: refs, by: "user" };
+    }
     /** Throws why the task cannot be accepted now; the manifest of one that can. Asked again once git has answered. */
     const check = (): TaskManifest => {
       this.#refuseElsewhere(taskId);
@@ -2796,8 +2873,8 @@ export class TaskRunner {
     const now = this.#ownLine(taskId, p);
     if (now === null || now.queuedAt !== null) return;
     const queuedAt = new Date().toISOString();
-    setQueued(this.#db, p.id, taskId, p.name, queuedAt, continues);
-    notify(this.#queueListeners, (cb) => cb(taskId, { queuedAt, project: p.id }, null));
+    const written = setQueued(this.#db, p.id, taskId, p.name, queuedAt, continues, then);
+    notify(this.#queueListeners, (cb) => cb(taskId, { queuedAt, project: p.id, then: written.then }, null));
   }
 
   /**
@@ -2813,20 +2890,46 @@ export class TaskRunner {
     }
   }
 
-  /** Where task `taskId` is queued (when, and the project's id), as its line row says; null when it is not, or not held here. */
+  /**
+   * Where task `taskId` is queued (when, and the project's id), and what it is sent once its work has landed, as its
+   * line row says; null when it is not, or not held here.
+   */
   queue(taskId: string): TaskQueue | null {
+    const line = this.#queuedLine(taskId);
+    return line === null ? null : { queuedAt: line.queuedAt!, project: line.project, then: line.then };
+  }
+
+  /** The own line row of task `taskId` that says it is queued, when this node holds one. */
+  #queuedLine(taskId: string): LineRow | null {
     const row = this.#pool === undefined ? null : getTask(this.#db, taskId);
     if (row === null) return null;
     for (const p of projectsOf(row)) {
       const line = this.#ownLine(taskId, p);
-      if (line !== null && line.queuedAt !== null) return { queuedAt: line.queuedAt, project: p.id };
+      if (line !== null && line.queuedAt !== null) return line;
     }
     return null;
   }
 
   /**
-   * Called whenever a task is queued here (`queue` is where, `reason` null) or leaves the queue (`queue` null, and
-   * the `reason` it went, as `unqueue` was given it or as input of the user's or an archive made it).
+   * The note task `taskId`'s agent left for after its work lands (`ready`'s `then`, its `text`): kept, as the agent's
+   * (`by` `agent`), when the task is queued to continue and its accept gave no prompt, replacing a note it left before.
+   * Answers which: `"kept"`, `"yours"` (the accept gave one, which stands) or `"none"` (the task is not queued to
+   * continue here). Called from the task's train turn, which runs on its holder.
+   */
+  leaveThen(taskId: string, text: string): "kept" | "yours" | "none" {
+    const line = this.#queuedLine(taskId);
+    if (line === null || !line.continues) return "none";
+    if (line.then?.by === "user") return "yours";
+    const written = setThen(this.#db, line.project, taskId, line.name, { text, attachments: [], by: "agent" });
+    const queue = { queuedAt: written.queuedAt!, project: written.project, then: written.then };
+    notify(this.#queueListeners, (cb) => cb(taskId, queue, null));
+    return "kept";
+  }
+
+  /**
+   * Called whenever a task is queued here (`queue` is where, `reason` null), what a queued one is sent once its work
+   * lands changes (the same), or it leaves the queue (`queue` null, and the `reason` it went, as `unqueue` was given it
+   * or as input of the user's or an archive made it).
    */
   onQueue(cb: (taskId: string, queue: TaskQueue | null, reason: string | null) => void): () => void {
     this.#queueListeners.add(cb);
@@ -3356,8 +3459,9 @@ export class TaskRunner {
   /**
    * What the task's turn starts Claude Code with. A train turn (`train`) runs in `auto` whatever the task's mode (which
    * stays as it is), with meddle's train tools (`trainToolList`) allowed without asking. A call is logged in the task's
-   * log; a `decline` takes the task off its queue then and there, with the agent's reason: this node runs the turn, so it
-   * holds the task's line, and nothing waits on a caller of `trainTurn`, which a restart may have cut off.
+   * log; a `decline` takes the task off its queue then and there, with the agent's reason, and `ready`'s `then` is
+   * left on its queue entry (`leaveThen`): this node runs the turn, so it holds the task's line, and nothing waits on a
+   * caller of `trainTurn`, which a restart may have cut off.
    */
   async #engineInput(
     taskId: string,
@@ -3413,7 +3517,7 @@ export class TaskRunner {
       const tools = trainToolList(train, (e) => {
         this.#record(taskId, e);
         if (e.subtype === "train_decline") this.#leaveQueue(taskId, declineReason(e.reason));
-      });
+      }, (text) => this.leaveThen(taskId, text));
       input.extraMcpServers = { meddle: trainServer(tools) };
       input.allowedTools = [...TRAIN_TOOLS];
       this.#deps.hooks?.trainTools?.(taskId, tools);

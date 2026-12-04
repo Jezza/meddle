@@ -7,7 +7,8 @@ import type { DiffRow, Hunk } from "./diff-model";
 export type ThreadItem =
   /**
    * `attachments`: the files the prompt carried (the refs meddle logged beside its text). `by: "meddle"`: the merge
-   * train's prompt (a `train_turn`), not one of yours.
+   * train's prompt (a `train_turn`), or the one the task's agent left for after its work landed (a `then`), not one of
+   * yours.
    */
   | { kind: "user"; text: string; attachments: Attachment[]; by?: "meddle" }
   | { kind: "assistant"; text: string; thinking?: string }
@@ -307,7 +308,8 @@ export function buildThread(events: Array<{ seq: number; message: unknown; at?: 
         top.push({ kind: "status", text: `Message ${str(m.status)}` });
         return;
       case "train_turn":
-        // The train's prompt starts the turn as yours would, marked as meddle's.
+      case "then":
+        // The train's prompt, or the agent's own for after landing, starts the turn as yours would, marked as meddle's.
         top.push({ kind: "user", text: str(m.text), attachments: [], by: "meddle" });
         return;
       case "train_decline":

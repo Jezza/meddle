@@ -1062,7 +1062,9 @@ export function createNodeHost(deps: NodeHostDeps): Host {
       sendNow: async () => { await runner.sendNow(id); },
       takeBackQueued: async () => ({ prompts: await runner.takeBackQueued(id) }),
       dropQueued: ({ entry }) => runner.dropQueued(id, entry),
-      accept: (input) => runner.accept(id, { continue: input.continue === true }),
+      accept: (input) => runner.accept(id, {
+        continue: input.continue === true, ...(input.then === undefined ? {} : { then: input.then }),
+      }),
       unqueue: () => runner.unqueue(id, UNQUEUED_BY_USER),
       retry: () => runner.retry(id),
       approve: async ({ requestId, updatedInput }) => {

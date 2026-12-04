@@ -6,7 +6,7 @@ import { join } from "node:path";
 import { openDb } from "../src/store/db";
 import {
   deleteProjectRows, lineChanges, listBranchRows, listLineRows, mergeBranchRows, mergeLineRows, rowChanges, setQueued, settleBranchRows, waitingBranchRows,
-  writeBranchRow, writeLineRow, type BranchRow, type LineRow,
+  setThen, writeBranchRow, writeLineRow, type BranchRow, type LineRow, type Then,
 } from "../src/pool/rows";
 import { holdLineRows, reclaimLineRows, releaseLineRows } from "../src/projects/lines";
 import { shortId } from "../src/pool/ids";
@@ -19,7 +19,7 @@ const N1 = "1".repeat(64);
 const N2 = "2".repeat(64);
 
 function line(epoch: number, seq: number, extra: Partial<LineRow> = {}): LineRow {
-  return { project: "p", task: "t", name: "w", holder: N1, epoch, seq, commit: A, base: [B], archived: false, queuedAt: null, continues: false, ...extra };
+  return { project: "p", task: "t", name: "w", holder: N1, epoch, seq, commit: A, base: [B], archived: false, queuedAt: null, continues: false, then: null, ...extra };
 }
 
 function branch(seq: number, extra: Partial<BranchRow> = {}): BranchRow {
@@ -332,7 +332,7 @@ function withoutContinues(row: LineRow): Omit<LineRow, "continues"> {
 test("continues goes with queuedAt: set with it, replicated, kept by writers that omit the queue, and cleared with it", async () => {
   const one = openDb(":memory:");
   const two = openDb(":memory:");
-  const { seq: _, queuedAt: __, continues: ___, ...first } = line(0, 0);
+  const { seq: _, queuedAt: __, continues: ___, then: ____, ...first } = line(0, 0);
   writeLineRow(one, first);
   const queued = setQueued(one, "p", "t", "w", QUEUED, true);
   expect(queued).toEqual(line(0, 2, { queuedAt: QUEUED, continues: true }));
@@ -363,6 +363,101 @@ test("an older relay without continues doesn't clear it, and rows differing only
     for (const row of order) mergeLineRows(other, [row]);
     expect(listLineRows(other)).toEqual([continuing]);
   }
+});
+
+const NEXT: Then = { text: "next", attachments: [{ hash: "c".repeat(64), name: "a.png", type: "image/png", size: 3 }], by: "user" };
+
+/** A line with no row fields but its key and place, as `writeLineRow` takes it, with a row written for it on `db`. */
+function firstWrite(db: ReturnType<typeof openDb>) {
+  const { seq: _, queuedAt: __, continues: ___, then: ____, ...first } = line(0, 0);
+  writeLineRow(db, first);
+  return first;
+}
+
+test("a queued row keeps what its task is sent once it lands, and loses it with the queue", () => {
+  const db = openDb(":memory:");
+  firstWrite(db);
+  expect(setQueued(db, "p", "t", "w", QUEUED, true, NEXT)).toEqual(line(0, 2, { queuedAt: QUEUED, continues: true, then: NEXT }));
+  expect(listLineRows(db)).toEqual([line(0, 2, { queuedAt: QUEUED, continues: true, then: NEXT })]);
+  // Never without continues, nor without the queue.
+  expect(setQueued(db, "p", "t", "w", QUEUED, false, NEXT)).toMatchObject({ continues: false, then: null });
+  expect(listLineRows(db)[0]!.then).toBeNull();
+  setQueued(db, "p", "t", "w", QUEUED, true, NEXT);
+  expect(setQueued(db, "p", "t", "w", null)).toMatchObject({ queuedAt: null, continues: false, then: null });
+  expect(listLineRows(db)[0]!.then).toBeNull();
+
+  // On a row queued to continue it is set and replaced; on any other row it is refused.
+  setQueued(db, "p", "t", "w", QUEUED, true);
+  const agents: Then = { text: "deploy", attachments: [], by: "agent" };
+  const set = setThen(db, "p", "t", "w", agents);
+  expect(set).toMatchObject({ queuedAt: QUEUED, continues: true, then: agents });
+  expect(set.seq).toBe(listLineRows(db)[0]!.seq);
+  expect(setThen(db, "p", "t", "w", NEXT).then).toEqual(NEXT);
+  expect(listLineRows(db)[0]!.then).toEqual(NEXT);
+  expect(setThen(db, "p", "t", "w", null).then).toBeNull();
+  setQueued(db, "p", "t", "w", QUEUED);
+  expect(() => setThen(db, "p", "t", "w", NEXT)).toThrow("not queued to continue");
+  setQueued(db, "p", "t", "w", null);
+  expect(() => setThen(db, "p", "t", "w", NEXT)).toThrow("not queued to continue");
+  expect(() => setThen(db, "p", "t", "other", NEXT)).toThrow("no line row");
+  expect(listLineRows(db)[0]!.then).toBeNull();
+});
+
+test("a peer's row without then reads as none, and does not unseat one with it", () => {
+  const withThen = line(0, 4, { queuedAt: QUEUED, continues: true, then: NEXT });
+  const { then: _, ...without } = withThen;
+  const db = openDb(":memory:");
+  expect(mergeLineRows(db, [without])).toEqual({ changed: ["p"], rejected: 0 });
+  expect(listLineRows(db)).toEqual([line(0, 4, { queuedAt: QUEUED, continues: true, then: null })]);
+  // The row with it, of the same key, epoch and seq, wins over the one without; the one without never wins back.
+  expect(mergeLineRows(db, [withThen])).toEqual({ changed: ["p"], rejected: 0 });
+  expect(mergeLineRows(db, [without])).toEqual({ changed: [], rejected: 0 });
+  expect(listLineRows(db)).toEqual([withThen]);
+  for (const order of [[withThen, without], [without, withThen]]) {
+    const other = openDb(":memory:");
+    for (const row of order) mergeLineRows(other, [row]);
+    expect(listLineRows(other)).toEqual([withThen]);
+  }
+  // A then on a row that does not continue is none; one that is not a prompt drops the row.
+  expect(mergeLineRows(db, [line(0, 5, { queuedAt: QUEUED, then: NEXT })])).toEqual({ changed: ["p"], rejected: 0 });
+  expect(listLineRows(db)[0]!.then).toBeNull();
+  const bad = [
+    { text: 7, attachments: [], by: "user" },
+    { text: "x", attachments: [{ hash: "c" }], by: "user" },
+    { text: "x", attachments: [], by: "someone" },
+    "x",
+  ];
+  for (const then of bad) {
+    const row = line(0, 9, { queuedAt: QUEUED, continues: true, then: then as unknown as Then });
+    expect(mergeLineRows(db, [row])).toEqual({ changed: [], rejected: 1 });
+  }
+});
+
+test("a holder's later write keeps then", () => {
+  const db = openDb(":memory:");
+  const first = firstWrite(db);
+  setQueued(db, "p", "t", "w", QUEUED, true, NEXT);
+  // A new commit, and a new holder one epoch up as a move writes it: neither says anything of the queue.
+  expect(writeLineRow(db, { ...first, commit: B.slice(0, 40) })).toMatchObject({ queuedAt: QUEUED, continues: true, then: NEXT });
+  expect(writeLineRow(db, { ...first, holder: N2, epoch: 1 })).toMatchObject({ holder: N2, queuedAt: QUEUED, continues: true, then: NEXT });
+  expect(holdLineRows(db, N1, "t")).toEqual(["w"]);
+  expect(listLineRows(db)).toMatchObject([{ holder: N1, epoch: 2, queuedAt: QUEUED, continues: true, then: NEXT }]);
+  // One that sets the queue sets it all.
+  expect(writeLineRow(db, { ...first, epoch: 2, queuedAt: null })).toMatchObject({ queuedAt: null, continues: false, then: null });
+});
+
+test("a row with then round-trips the wire", async () => {
+  const one = openDb(":memory:");
+  firstWrite(one);
+  setQueued(one, "p", "t", "w", QUEUED, true, NEXT);
+  // What `PeerObject.rowsOf` answers for the project, as it goes over the wire.
+  const sent = JSON.parse(JSON.stringify(listLineRows(one, "p"))) as LineRow[];
+  const { Value } = await import("typebox/value");
+  for (const row of sent) expect(Value.Check(LineRowSchema, row)).toBe(true);
+  const two = openDb(":memory:");
+  expect(mergeLineRows(two, sent)).toEqual({ changed: ["p"], rejected: 0 });
+  expect(listLineRows(two, "p")).toEqual(listLineRows(one, "p"));
+  expect(listLineRows(two, "p")[0]!.then).toEqual(NEXT);
 });
 
 test("a database from before queues gets the column, its rows unqueued, and keeps writing", async () => {

@@ -12,7 +12,7 @@ import { shortId } from "../../pool/ids";
 import { errorText, type Hosts, storedView, storeView, useAction, useDraft, useNarrow, useNow, useObject, useTick, useValue } from "./hooks";
 import { AgentsPanel } from "./Agents";
 import { agentSeconds, rootOf, toolCount } from "./agents-model";
-import { draftAttachments, readyToSend } from "./attach-model";
+import { draftAttachments, type Draft, readyToSend } from "./attach-model";
 import { AttachButton, AttachmentList, DraftChips, type Drafts, useDrafts, useFileTarget } from "./Attachments";
 import { Changes } from "./Changes";
 import { changeCount } from "./changes-model";
@@ -147,16 +147,37 @@ function TaskLoaded({ node, pool, task, session, tab, view, onView }: {
   const [failed, setFailed] = useState<Failed[]>([]);
   const failedId = useRef(0);
   const dropFailed = (id: number) => setFailed((all) => all.filter((f) => f.id !== id));
+  /** Puts a prompt back into the composer, its text after what the box holds and its files beside the box's own. */
+  const putBack = (p: { text: string; attachments: Attachment[] }) => {
+    if (p.text !== "") setDraft((d) => (d.trim() === "" ? p.text : `${d}\n\n${p.text}`));
+    drafts.restore(p.attachments);
+  };
   const editFailed = (f: Failed) => {
     dropFailed(f.id);
-    if (f.text !== "") setDraft((d) => (d.trim() === "" ? f.text : `${d}\n\n${f.text}`));
-    drafts.restore(f.attachments);
+    putBack(f);
     box.current?.focus();
   };
-  /** What follows the thread's items: what waits on you, the queued prompts, the prompts that could not be sent. */
+  /**
+   * What the composer holds, for the head's Accept & continue to send once the work lands (`take` empties the box of
+   * what was sent, keeping what came meanwhile), and where Unqueue puts back a prompt of yours that was kept for then.
+   */
+  const composer: ComposerHeld = {
+    text: draft,
+    files: drafts.drafts,
+    take: (text, files) => {
+      setDraft((t) => (t === text ? "" : t));
+      for (const d of files) drafts.remove(d.id);
+    },
+    putBack,
+  };
+  /**
+   * What follows the thread's items: what waits on you, the queued prompts and the one kept for after the work lands,
+   * the prompts that could not be sent.
+   */
   const after = <>
     {pending.map((p) => <PendingPanel key={p.requestId} task={task} pending={p} />)}
     {queued.map((prompt, i) => <Queued key={i} task={task} prompt={prompt} />)}
+    {queue?.then != null && <KeptThen then={queue.then} />}
     {!archived && failed.map((f) => (
       <FailedMessage key={f.id} task={task} failed={f} disabled={moving} onSent={() => dropFailed(f.id)} onEdit={() => editFailed(f)} />
     ))}
@@ -165,7 +186,7 @@ function TaskLoaded({ node, pool, task, session, tab, view, onView }: {
     <div class="task">
       <TaskHead task={task} nodes={nodes} nodeId={nodeId} title={manifest.title} state={state} pendingCount={pending.length} moving={moving}
         partly={acceptance === "partly" && !archived && state !== "moved"} queue={queue} merge={manifest.merge !== undefined}
-        projects={manifest.projects.length} noRestore={noRestore} view={view} onView={onView}
+        projects={manifest.projects.length} noRestore={noRestore} view={view} onView={onView} composer={composer}
         changes={switchable ? { count: changeCount(changes), on: showChanges } : null} />
       {move !== null && <MoveBanner task={task} move={move} to={nameOf(move.to)} />}
       {showChanges ? <Changes task={task} /> : state === "moved" ? (
@@ -198,12 +219,27 @@ function TaskLoaded({ node, pool, task, session, tab, view, onView }: {
 
 // ─── the head ───
 
-function TaskHead({ task, nodes, nodeId, title, state, pendingCount, moving, partly, queue, merge, projects, noRestore, view, onView, changes }: {
+/** What a task queued to continue is sent once its work has landed (`queue.then`): yours, or its agent's. */
+type QueuedThen = { text: string; attachments: Attachment[]; by: "user" | "agent" };
+
+/** What `TaskLoaded` lends the head of its composer (see there). */
+type ComposerHeld = {
+  text: string; files: Draft[];
+  take(text: string, files: Draft[]): void;
+  putBack(p: { text: string; attachments: Attachment[] }): void;
+};
+
+function TaskHead({
+  task, nodes, nodeId, title, state, pendingCount, moving, partly, queue, merge, projects, noRestore, view, onView, changes, composer,
+}: {
   task: TaskRef; nodes: PoolRef["nodes"]["value"]; nodeId: string; title: string; state: string; pendingCount: number; moving: boolean;
   /** A pushed branch contains the task's line for some of its projects, not all: nothing is archived yet. */
   partly: boolean;
-  /** Where the task is queued on its project's train; null when it is not, undefined from a node that has no queue. */
-  queue: { queuedAt: string; project: string } | null | undefined;
+  /**
+   * Where the task is queued on its project's train, and what it is sent once its work has landed; null when it is not
+   * queued, undefined from a node that has no queue.
+   */
+  queue: { queuedAt: string; project: string; then?: QueuedThen | null } | null | undefined;
   /** A merge task of the train: it lands with its batch, and is never accepted. */
   merge: boolean;
   /** How many projects the task has: one with none has no train to accept it. */
@@ -213,6 +249,8 @@ function TaskHead({ task, nodes, nodeId, title, state, pendingCount, moving, par
   view: View; onView(view: View): void;
   /** The `Thread` / `Changes n` switch: the non-empty changes (no number for none), and whether they show; null hides it. */
   changes: { count: number; on: boolean } | null;
+  /** The composer: what Accept & continue takes as the prompt for after the work lands, where Unqueue puts it back. */
+  composer: ComposerHeld;
 }) {
   const [renaming, setRenaming] = useState(false);
   const [restoreAt, setRestoreAt] = useState<Anchor | null>(null);
@@ -229,8 +267,25 @@ function TaskHead({ task, nodes, nodeId, title, state, pendingCount, moving, par
   const archived = state === "archived";
   // Nothing to land: no change of the task's own is off the default branch (its work landed, or it has none yet).
   const nothingToLand = changes !== null && changes.count === 0;
-  // A holder of an older meddle would drop `continue`, and archive the task once its work lands.
-  const noContinue = nodes.find((n) => n.nodeId === nodeId)?.acceptContinue !== true;
+  // A holder of an older meddle would drop `continue`, and archive the task once its work lands; or drop `then`.
+  const holder = nodes.find((n) => n.nodeId === nodeId);
+  const noContinue = holder?.acceptContinue !== true;
+  const noThen = holder?.acceptThen !== true;
+  // What the composer holds goes with Accept & continue, as the prompt for after the work lands: not while it could not
+  // be sent (a file uploading or refused), and never to a holder that would drop it, which leaves the composer alone.
+  const holdsThen = !noThen && (composer.text.trim() !== "" || composer.files.length > 0);
+  const acceptContinue = async () => {
+    setAcceptAt(null);
+    const { text, files } = composer;
+    const then = holdsThen ? { text, attachments: draftAttachments(files) } : null;
+    const accepted = await action.run(() => task.accept({ continue: true, ...(then === null ? {} : { then }) }));
+    if (accepted && then !== null) composer.take(text, files);
+  };
+  // A prompt of yours kept for after landing comes back into the composer once the task is off the train.
+  const unqueue = async () => {
+    const kept = queue?.then?.by === "user" ? queue.then : null;
+    if ((await action.run(() => task.unqueue({}))) && kept !== null) composer.putBack(kept);
+  };
   const live = state === "running" || state === "waiting";
   const stateText = pendingCount > 0 ? "waiting on you" : state;
   const offer = trainOffer({ state, queued: queue === undefined ? null : queue !== null, merge, moving, projects });
@@ -298,7 +353,7 @@ function TaskHead({ task, nodes, nodeId, title, state, pendingCount, moving, par
           </span>
         )}
         {offer === "unqueue" && (
-          <button disabled={action.busy} onClick={() => action.run(() => task.unqueue({}))}>Unqueue</button>
+          <button disabled={action.busy} onClick={() => void unqueue()}>Unqueue</button>
         )}
         {archived && <>
           <button disabled={action.busy || noRestore !== null} title={noRestore ?? undefined} onClick={(e) => setRestoreAt({ el: e.currentTarget })}>Restore ▾</button>
@@ -338,7 +393,8 @@ function TaskHead({ task, nodes, nodeId, title, state, pendingCount, moving, par
       )}
       {acceptAt !== null && (
         <Popover anchor={acceptAt} onClose={() => setAcceptAt(null)}>
-          <MenuItem onClick={() => { setAcceptAt(null); void action.run(() => task.accept({ continue: true })); }}>
+          <MenuItem disabled={holdsThen && !readyToSend(composer.text, composer.files)}
+            onClick={() => void acceptContinue()}>
             <Glyph name="merge" cls="train-ico" /> Accept &amp; continue
           </MenuItem>
         </Popover>
@@ -1216,6 +1272,20 @@ function Queued({ task, prompt }: { task: TaskRef; prompt: Prompt }) {
   return (
     <div class="msg you queued">
       <PromptBody text={prompt.text} attachments={prompt.attachments} />
+      <span class="tag">queued</span>
+    </div>
+  );
+}
+
+/**
+ * The prompt kept for after the task's work lands, shown with the queued prompts as one: yours as a prompt of yours,
+ * the agent's marked as meddle's, as the train's prompts are. Nothing takes it back here: Unqueue gives yours back.
+ */
+function KeptThen({ then }: { then: QueuedThen }) {
+  return (
+    <div class={then.by === "agent" ? "msg you meddle queued" : "msg you queued"}>
+      {then.by === "agent" && <div class="by" title="Merge train">meddle</div>}
+      <PromptBody text={then.text} attachments={then.attachments} />
       <span class="tag">queued</span>
     </div>
   );

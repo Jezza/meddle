@@ -393,7 +393,7 @@ const GROUPS: Group[] = [
       },
       {
         name: "task accept",
-        usage: ["task accept [--continue] <task-id>..."],
+        usage: ["task accept [--continue [--then <prompt>]] <task-id>..."],
         summary: "Queue tasks on their project's merge train, which lands their work on the project's default branch.",
         details:
           "Takes any number of task ids (or unique prefixes), from any node, and prints `queued <id> on <project>'s " +
@@ -402,7 +402,8 @@ const GROUPS: Group[] = [
           "gets a turn of its own to do that), has tasks that land together checked by a merge task, which runs those " +
           "tests, and then " +
           "moves the default branch to the result, which archives the tasks. A running task can be accepted; its turn " +
-          "goes on. A task leaves the train again when you unqueue it, send it a prompt (or steer or retry it) or " +
+          "goes on. With --then, each task is sent that prompt once its work has landed. A task leaves the train " +
+          "again when you unqueue it, send it a prompt (or steer or retry it) or " +
           "archive it, or when the train gives up on it; the dashboard then says why. Watch the train with `train`. " +
           "Each task is tried on its own: one that is refused (`send or clear the waiting prompts first`, `accept " +
           "handles one project for now; push to land the rest` for a task of several projects, or `nothing to land: the " +

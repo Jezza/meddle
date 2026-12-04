@@ -12,7 +12,7 @@ import { TaskObject } from "../src/state/contracts";
 import { listEvents } from "../src/store/events";
 import { getTask, updateTask } from "../src/store/records";
 import { pauseTrain } from "../src/train/train";
-import { UNQUEUED_ARCHIVED, UNQUEUED_BY_INPUT, UNQUEUED_BY_USER } from "../src/tasks/durable";
+import { UNQUEUED_ARCHIVED, UNQUEUED_BY_INPUT, UNQUEUED_BY_USER, type TaskQueue } from "../src/tasks/durable";
 import { createTask } from "./helpers";
 import { linkClient, poolNodes, type GitPoolNode } from "./pool-helpers";
 
@@ -26,7 +26,7 @@ async function queueNodes(...args: Parameters<typeof poolNodes>): ReturnType<typ
   return made;
 }
 
-type Queue = { queuedAt: string; project: string } | null;
+type Queue = TaskQueue | null;
 
 /** Polls `get` until it returns `want`; fails with the last value after `ms` (20 s). */
 async function until<T>(what: string, get: () => Promise<T> | T, want: T, ms = 20_000): Promise<void> {
@@ -110,7 +110,7 @@ test("accept queues an idle task with work: its own line row says when", async (
     const at = queuedAt(A, P.id, m.id);
     expect(typeof at).toBe("string");
     expect(at! >= before && at! <= new Date().toISOString()).toBe(true);
-    expect(A.runner.queue(m.id)).toEqual({ queuedAt: at!, project: P.id });
+    expect(A.runner.queue(m.id)).toEqual({ queuedAt: at!, project: P.id, then: null });
     expect(events).toEqual(["queued"]);
     // It is still this node's line, at the same commit.
     expect(listLineRows(A.db, P.id, m.id)[0]).toMatchObject({ holder: A.id, archived: false });
@@ -446,7 +446,7 @@ test("accepting a running task keeps it queued until its turn ends, and after", 
     // The turn's end wrote the line again; the queue is as it was.
     await Bun.sleep(300);
     expect(queuedAt(A, P.id, m.id)).toBe(at);
-    expect(A.runner.queue(m.id)).toEqual({ queuedAt: at!, project: P.id });
+    expect(A.runner.queue(m.id)).toEqual({ queuedAt: at!, project: P.id, then: null });
     expect(events).toEqual(["queued"]);
   } finally {
     await close();
@@ -467,7 +467,7 @@ test("the task serves its queue, and Accept and Unqueue, to a client", async () 
       await withWork(A, m.id);
 
       await task.accept({});
-      await until("the task's queue", () => task.queue.value, { queuedAt: queuedAt(A, P.id, m.id)!, project: P.id } as Queue);
+      await until("the task's queue", () => task.queue.value, { queuedAt: queuedAt(A, P.id, m.id)!, project: P.id, then: null } as Queue);
 
       await task.unqueue({});
       await until("the task's queue", () => task.queue.value, null as Queue);
@@ -482,6 +482,43 @@ test("the task serves its queue, and Accept and Unqueue, to a client", async () 
     }
   } finally {
     await owner.close();
+    await close();
+  }
+}, 60_000);
+
+test("then needs continue; a blank one with no attachments is none", async () => {
+  const { nodes, close } = await queueNodes(1);
+  const A = nodes[0]!;
+  try {
+    const P = A.project;
+    const m = await createTask(A, { title: "t", projectIds: [P.id] });
+    await withWork(A, m.id);
+    await expect(A.runner.accept(m.id, { then: { text: "x" } })).rejects.toThrow("then needs continue");
+    await expect(A.runner.accept(m.id, { continue: false, then: { text: "x" } })).rejects.toThrow("then needs continue");
+    expect(A.runner.queue(m.id)).toBeNull();
+
+    // No prompt at all: accepted as without one.
+    await A.runner.accept(m.id, { continue: true, then: { text: "  \n" } });
+    expect(A.runner.queue(m.id)).toEqual({ queuedAt: queuedAt(A, P.id, m.id)!, project: P.id, then: null });
+    expect(listLineRows(A.db, P.id, m.id)[0]).toMatchObject({ continues: true, then: null });
+    await A.runner.unqueue(m.id, UNQUEUED_BY_USER);
+    await A.runner.accept(m.id, { then: { text: "", attachments: [] } });
+    expect(listLineRows(A.db, P.id, m.id)[0]).toMatchObject({ continues: false, then: null });
+    await A.runner.unqueue(m.id, UNQUEUED_BY_USER);
+
+    // Its attachments are refused as a prompt's are, and only their refs are kept.
+    const bad = { hash: "nope", name: "a.txt", type: "text/plain", size: 1 };
+    await expect(A.runner.accept(m.id, { continue: true, then: { text: "x", attachments: [bad] } })).rejects.toThrow("bad attachment");
+    expect(A.runner.queue(m.id)).toBeNull();
+    const { hash, size } = await A.runner.blobs.store.write((async function* () { yield new TextEncoder().encode("hi"); })());
+    const file = { hash, name: "a.txt", type: "text/plain", size, extra: true };
+    await A.runner.accept(m.id, { continue: true, then: { text: "x", attachments: [file] } });
+    expect(A.runner.queue(m.id)?.then).toEqual({ text: "x", attachments: [{ hash, name: "a.txt", type: "text/plain", size: 2 }], by: "user" });
+
+    // Accepting a queued task changes nothing, a prompt with it included.
+    await A.runner.accept(m.id, { continue: true, then: { text: "other" } });
+    expect(A.runner.queue(m.id)?.then?.text).toBe("x");
+  } finally {
     await close();
   }
 }, 60_000);

@@ -566,9 +566,20 @@ export const TaskObject = remote("meddle.task", {
         /**
          * Whether the user accepted the task for its project's train, and still has it queued: when (ISO) and the
          * project's id; null when it is not queued. Read from the task's own line row, which its holder writes, so it
-         * moves with the task. A node older than this serves no `queue`: read a missing member as null.
+         * moves with the task. A node older than this serves no `queue`: read a missing member as null. `then`: what
+         * the task, accepted to continue, is sent once its work has landed, its text and attachments, and whose it is
+         * (`user`, given with the accept; `agent`, left by its agent through `ready`); null for nothing, and missing
+         * from a node older than it.
          */
-        queue: Nullable(Type.Object({ queuedAt: Type.String(), project: Type.String() })),
+        queue: Nullable(Type.Object({
+          queuedAt: Type.String(),
+          project: Type.String(),
+          then: Type.Optional(Nullable(Type.Object({
+            text: Type.String(),
+            attachments: Type.Array(AttachmentSchema),
+            by: Type.Union([Type.Literal("user"), Type.Literal("agent")]),
+          }))),
+        })),
         /**
          * Every local bookmark under the task's namespace, per project (its id) in the manifest's order: the project's
          * own and the side bookmarks. Re-read when projects change, when the task changes state, and every 60 s.
@@ -622,9 +633,15 @@ export const TaskObject = remote("meddle.task", {
          * land: the task's work is already on <branch>`, `send or clear the waiting prompts first`, `accept handles one
          * project for now; push to land the rest`, `a merge task lands with its train`, and while the task is not live
          * here (moved, archived, being received) or is moving. With `continue`, the task is not archived once its work
-         * lands: it continues on the branch's new commit (Accept & continue).
+         * lands: it continues on the branch's new commit (Accept & continue). With `then` too, a prompt (its text and
+         * attachments, refused as `prompt` refuses them), the task is sent it once its work has landed; refused `then
+         * needs continue` without `continue`, and none when its text is blank and it has no attachments. A node older
+         * than `then` drops it (its summary has no `acceptThen`).
          */
-        accept: method(Type.Object({ continue: Type.Optional(Type.Boolean()) })),
+        accept: method(Type.Object({
+          continue: Type.Optional(Type.Boolean()),
+          then: Type.Optional(Type.Object({ text: Type.String(), attachments: Type.Array(AttachmentSchema) })),
+        })),
         /**
          * Takes the task off its project's train. A task not queued stays as it is; refused while it is not live here.
          * Input of the user's that runs in an accepted task does the same (a prompt, a steer, Send now, Retry);
@@ -835,6 +852,11 @@ export const NodeSummarySchema = Type.Object({
   mergeStarts: Type.Optional(Type.Boolean()),
   /** Whether the node takes Accept & continue (`accept`'s `continue`): an older one would drop it and archive the task. */
   acceptContinue: Type.Optional(Type.Boolean()),
+  /**
+   * Whether the node takes a prompt for after the work lands with Accept & continue (`accept`'s `then`): an older one
+   * would drop it.
+   */
+  acceptThen: Type.Optional(Type.Boolean()),
   /** Its link with each peer it is connected to, by node id. */
   links: Type.Optional(Type.Record(Type.String(), PeerLinkSchema)),
 });
@@ -901,6 +923,14 @@ export const LineRowSchema = Type.Object({
   queuedAt: Type.Optional(Nullable(Type.String())),
   /** Whether the queued task continues once its work lands (Accept & continue); absent from a node of a meddle before it. */
   continues: Type.Optional(Type.Boolean()),
+  /**
+   * What the task, queued to continue, is sent once its work has landed (`Then`), null for nothing; absent from a node
+   * of a meddle before it. `by` a plain string, so that a row with a value this meddle does not know is dropped by
+   * `mergeLineRows` rather than failing the whole state.
+   */
+  then: Type.Optional(Nullable(Type.Object({
+    text: Type.String(), attachments: Type.Array(AttachmentSchema), by: Type.String(),
+  }))),
 });
 
 /**
@@ -935,6 +965,11 @@ export const PoolNodeSchema = Type.Object({
   attachments: Type.Boolean(),
   /** Whether the node takes Accept & continue (false for a node of an older meddle). */
   acceptContinue: Type.Boolean(),
+  /**
+   * Whether the node takes a prompt for after the work lands with Accept & continue (false for a node of an older
+   * meddle).
+   */
+  acceptThen: Type.Boolean(),
   /** Its link with each peer it is connected to, by node id, as it last reported them ({} for a node of an older meddle). */
   links: Type.Record(Type.String(), PeerLinkSchema),
   lastSeenAt: Nullable(Type.String()),

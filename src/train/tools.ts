@@ -26,10 +26,14 @@ export const TRAIN_TOOLS = ["mcp__meddle__decline", "mcp__meddle__ready", "mcp__
 
 /**
  * The tools of a train turn of `kind`: `blame(task, reason)` for the merge task's turns, `decline(reason)` and
- * `ready(tests)` for a task's. A call is told to `record` as a `train_decline`, `train_ready` or `train_blame` event; the
- * turn's outcome is read from those (`trainOutcome`), so it survives a restart.
+ * `ready(tests, then)` for a task's. A call is told to `record` as a `train_decline`, `train_ready` or `train_blame`
+ * event; the turn's outcome is read from those (`trainOutcome`), so it survives a restart. `ready`'s `then`, the
+ * agent's note for after its work lands, goes to `leaveThen` (`TaskRunner.leaveThen`, bound to the task), and the
+ * answer says what became of it; without `leaveThen` it is not kept, as for a task that does not continue.
  */
-export function trainToolList(kind: TrainTurnKind, record: (e: MeddleEvent) => void): SdkMcpToolDefinition<any>[] {
+export function trainToolList(
+  kind: TrainTurnKind, record: (e: MeddleEvent) => void, leaveThen?: (text: string) => "kept" | "yours" | "none",
+): SdkMcpToolDefinition<any>[] {
   if (kind === "merge") {
     return [tool(
       "blame",
@@ -63,18 +67,31 @@ export function trainToolList(kind: TrainTurnKind, record: (e: MeddleEvent) => v
       {
         tests: z.array(z.string().min(1)).min(1)
           .describe("Shell commands that run the tests covering your change, e.g. bun test test/foo.test.ts"),
+        then: z.string().min(1).optional().describe(
+          "What to do once your work has landed, if anything is left: you are sent this then. Only for a task that continues after landing.",
+        ),
       },
-      async ({ tests }) => {
+      async ({ tests, then }) => {
         record({ type: "meddle", subtype: "train_ready", tests });
-        return { content: [{ type: "text", text: "Ready. End your turn." }] };
+        if (then === undefined) return { content: [{ type: "text", text: "Ready. End your turn." }] };
+        return { content: [{ type: "text", text: READY_WITH[leaveThen?.(then) ?? "none"] }] };
       },
     ),
   ];
 }
 
+/** What `ready` answers, by what became of the agent's note for after landing (`TaskRunner.leaveThen`). */
+const READY_WITH = {
+  kept: "Ready. You will be sent that once your work has landed. End your turn.",
+  yours: "Ready. Your note was not kept: a prompt was already given for after landing. End your turn.",
+  none: "Ready. Your note was not kept: your task does not continue after landing. End your turn.",
+} as const;
+
 /** An in-process MCP server named `meddle` with the tools of a train turn of `kind` (`trainToolList`). */
-export function trainTools(kind: TrainTurnKind, record: (e: MeddleEvent) => void): McpSdkServerConfigWithInstance {
-  return trainServer(trainToolList(kind, record));
+export function trainTools(
+  kind: TrainTurnKind, record: (e: MeddleEvent) => void, leaveThen?: (text: string) => "kept" | "yours" | "none",
+): McpSdkServerConfigWithInstance {
+  return trainServer(trainToolList(kind, record, leaveThen));
 }
 
 /** An in-process MCP server named `meddle` serving `tools` (made by `trainToolList`). */

@@ -2,9 +2,11 @@
 // head, for every project of it, the task's holder archives it (at once when idle, at its turn's end when mid-turn),
 // its lines released. Some projects only is "partly accepted"; a conflicted branch accepts nothing.
 import { expect, test } from "bun:test";
-import { existsSync } from "node:fs";
-import { mkdir, writeFile } from "node:fs/promises";
+import { existsSync, readFileSync } from "node:fs";
+import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
 import { delimiter, join } from "node:path";
+import type { SdkMcpToolDefinition } from "@anthropic-ai/claude-agent-sdk";
 import { paths, type NodeConfig } from "../src/config";
 import { git, initColocated, jj } from "../src/jj";
 import { shortId } from "../src/pool/ids";
@@ -16,6 +18,7 @@ import { TaskObject } from "../src/state/contracts";
 import { listEvents } from "../src/store/events";
 import { getTask } from "../src/store/records";
 import { acceptance } from "../src/tasks/accept";
+import { UNQUEUED_BY_USER } from "../src/tasks/durable";
 import { pauseTrain } from "../src/train/train";
 import { createTask } from "./helpers";
 import { linkClient, peerReady, poolNodes, twoPoolNodes, type GitPoolNode } from "./pool-helpers";
@@ -557,3 +560,251 @@ test("a task whose work was accepted restores on another node through a move: it
     await close();
   }
 }, 60_000);
+
+/** The texts of the user prompts task `taskId`'s log holds on `node`, oldest first. */
+const userPrompts = (node: GitPoolNode, taskId: string) =>
+  listEvents(node.db, taskId).map((e) => e.message as { type?: string; message?: { content?: unknown } })
+    .filter((m) => m.type === "user").map((m) => m.message?.content);
+
+/** Task `taskId`'s logged events of meddle's of `subtype` on `node`. */
+const meddleEvents = (node: GitPoolNode, taskId: string, subtype: string) =>
+  listEvents(node.db, taskId).map((e) => e.message as Record<string, unknown>).filter((m) => m.type === "meddle" && m.subtype === subtype);
+
+/** What each user message `node`'s Claude Code was sent on stdin said (its content), oldest first, from `file`. */
+const sentTo = (file: string): unknown[] => {
+  if (!existsSync(file)) return [];
+  return readFileSync(file, "utf8").split("\n").filter(Boolean).map((l) => JSON.parse(l) as { via?: string; message?: { content?: unknown } })
+    .filter((f) => f.via === undefined).map((f) => f.message?.content);
+};
+
+/** What Claude Code is told before a kept prompt, of where the work landed. */
+const landedOn = (branch: string, commit: string) => `Your work landed on ${branch} at ${commit.slice(0, 12)}; your workspace is a new change on it.`;
+
+/** A task of `node`'s project with work, after one turn: what is accepted next. */
+async function taskWithWork(node: GitPoolNode, file = "work") {
+  const m = await createTask(node, { title: "t", projectIds: [node.project.id] });
+  const workspace = join(paths(node.cfg).task(m.id), "a");
+  await writeFile(join(workspace, file), `${file}\n`);
+  await promptAndWait(node, m.id, "Reply with the single word ok.");
+  return { m, workspace };
+}
+
+/** A node whose train is paused (the pushes land the work, not the train), its Claude Code's input kept in `input`. */
+async function inputNode() {
+  const dir = await mkdtemp(join(tmpdir(), "meddle-input-"));
+  const input = join(dir, "input.jsonl");
+  const { nodes, close } = await poolNodes(1, { nodes: [{ extraEnv: { MEDDLE_FIXTURE_INPUT: input } }] });
+  const A = nodes[0]!;
+  pauseTrain(A.db, A.project.id, "held by the test");
+  // The input's directory goes with the node: nothing of a test stays in the temp dir.
+  return { A, input, close: async () => { await close(); await rm(dir, { recursive: true, force: true }); } };
+}
+
+test("accepted to continue with a prompt, the task is sent it once its work has landed", async () => {
+  const { A, input, close } = await inputNode();
+  try {
+    const P = A.project;
+    const { m } = await taskWithWork(A);
+    await A.runner.accept(m.id, { continue: true, then: { text: "next" } });
+    const queue = A.runner.queue(m.id)!;
+    expect(queue).toEqual({ queuedAt: expect.any(String), project: P.id, then: { text: "next", attachments: [], by: "user" } });
+    // Nothing is sent while it is queued.
+    await Bun.sleep(500);
+    expect(userPrompts(A, m.id)).toEqual(["Reply with the single word ok."]);
+    expect(sentTo(input)).toEqual(["Reply with the single word ok."]);
+    const head = lineHead(A, P.id, m.id, "a")!;
+    const idle = new Promise<void>((res) => {
+      let ran = false;
+      const off = A.runner.onState((id, s) => {
+        if (id !== m.id) return;
+        if (s === "running") ran = true;
+        else if (s === "idle" && ran) { off(); res(); }
+      });
+    });
+
+    await pushMain(A, P, head);
+
+    await idle;
+    expect(A.runner.queue(m.id)).toBeNull();
+    // Logged as yours, after the landing; a turn ran for it.
+    const log = listEvents(A.db, m.id).map((e) => e.message as Record<string, unknown>);
+    const landedAt = log.findIndex((e) => e.subtype === "landed");
+    const sentAt = log.findIndex((e) => e.type === "user" && (e.message as { content?: unknown }).content === "next");
+    expect(landedAt).toBeGreaterThan(-1);
+    expect(sentAt).toBeGreaterThan(landedAt);
+    expect(log.slice(landedAt).filter((e) => e.subtype === "turn_started")).toHaveLength(1);
+    expect(log.slice(sentAt).some((e) => e.type === "result")).toBe(true);
+    expect(userPrompts(A, m.id)).toEqual(["Reply with the single word ok.", "next"]);
+    expect(meddleEvents(A, m.id, "then")).toEqual([]);
+    // Claude Code was told where the work landed first; the thread shows only the prompt.
+    expect(sentTo(input)).toEqual(["Reply with the single word ok.", `${landedOn("main", head)}\n\nnext`]);
+    expect(getTask(A.db, m.id)?.state).toBe("idle");
+  } finally {
+    await close();
+  }
+}, 90_000);
+
+test("a task that leaves the train without landing is never sent it", async () => {
+  const { A, input, close } = await inputNode();
+  try {
+    const P = A.project;
+    let tools: SdkMcpToolDefinition<any>[] | undefined;
+    A.hooks.trainTools = (_id, wired) => { tools = wired; };
+    const ways: Record<string, (taskId: string) => Promise<void>> = {
+      unqueue: (id) => A.runner.unqueue(id, UNQUEUED_BY_USER),
+      prompt: (id) => promptAndWait(A, id, "Reply with the single word ok."),
+      decline: async (id) => {
+        expect(await A.runner.trainTurn(id, "rebase", "Rebase it.")).toEqual({ kind: "done" });
+        await tools!.find((t) => t.name === "decline")!.handler({ reason: "not now" }, {});
+      },
+      archive: (id) => A.runner.archive(id),
+    };
+    for (const [way, leave] of Object.entries(ways)) {
+      const { m } = await taskWithWork(A, way);
+      await A.runner.accept(m.id, { continue: true, then: { text: `after ${way}` } });
+      expect(A.runner.queue(m.id)?.then).toEqual({ text: `after ${way}`, attachments: [], by: "user" });
+      await leave(m.id);
+      expect(A.runner.queue(m.id)).toBeNull();
+      expect(listLineRows(A.db, P.id, m.id).find((r) => r.name === "a")).toMatchObject({ queuedAt: null, then: null });
+
+      // Its work pushed by hand lands it as any task's: archived, and sent nothing. An archived task's line is out of
+      // the view a checkout fetches: main is put on it as a push of it would.
+      const head = lineHead(A, P.id, m.id, "a")!;
+      if (way === "archive") writeBranchRow(A.db, A.id, { project: P.id, branch: "main", commit: head, drops: [] });
+      else await pushMain(A, P, head);
+      await until(`the state of the task left by ${way}`, () => getTask(A.db, m.id)?.state, "archived");
+      await Bun.sleep(300);
+      expect(userPrompts(A, m.id).filter((t) => t === `after ${way}`)).toEqual([]);
+      expect(meddleEvents(A, m.id, "then")).toEqual([]);
+      expect(sentTo(input).some((c) => typeof c === "string" && c.includes(`after ${way}`))).toBe(false);
+    }
+  } finally {
+    await close();
+  }
+}, 240_000);
+
+test("while a pool update holds work nothing is sent; once it lets go, once", async () => {
+  const { A, input, close } = await inputNode();
+  try {
+    const P = A.project;
+    const { m } = await taskWithWork(A);
+    await A.runner.accept(m.id, { continue: true, then: { text: "next" } });
+    const head = lineHead(A, P.id, m.id, "a")!;
+    A.runner.setHolds({ turns: null, work: "update in progress", hosting: null });
+
+    await pushMain(A, P, head);
+    await until("the task's acceptance", () => A.runner.acceptance(m.id), "accepted");
+    await Bun.sleep(1000);
+    // Held: it has not continued, so it is still queued with its prompt, and nothing was sent.
+    expect(A.runner.queue(m.id)?.then).toEqual({ text: "next", attachments: [], by: "user" });
+    expect(meddleEvents(A, m.id, "landed")).toEqual([]);
+    expect(userPrompts(A, m.id)).toEqual(["Reply with the single word ok."]);
+
+    A.runner.setHolds({ turns: null, work: null, hosting: null });
+    await until("the prompts", () => userPrompts(A, m.id), ["Reply with the single word ok.", "next"]);
+    await until("the task's state", () => getTask(A.db, m.id)?.state === "idle" && A.runner.liveQuery(m.id) === null, true);
+    // Checked again (a hold that lifts, a line write), it is sent nothing more.
+    A.runner.setHolds({ turns: null, work: "update in progress", hosting: null });
+    A.runner.setHolds({ turns: null, work: null, hosting: null });
+    await A.runner.writeTaskLines(m.id);
+    await Bun.sleep(1000);
+    expect(userPrompts(A, m.id)).toEqual(["Reply with the single word ok.", "next"]);
+    expect(meddleEvents(A, m.id, "landed")).toHaveLength(1);
+    expect(sentTo(input)).toEqual(["Reply with the single word ok.", `${landedOn("main", head)}\n\nnext`]);
+  } finally {
+    await close();
+  }
+}, 90_000);
+
+test("while a pool update holds turns, a task with a prompt kept does not continue until they lift, and is sent it then", async () => {
+  const { A, close } = await inputNode();
+  try {
+    const P = A.project;
+    const { m, workspace } = await taskWithWork(A);
+    await A.runner.accept(m.id, { continue: true, then: { text: "next" } });
+    const head = lineHead(A, P.id, m.id, "a")!;
+    A.runner.setHolds({ turns: "update in progress", work: null, hosting: null });
+
+    await pushMain(A, P, head);
+    await until("the task's acceptance", () => A.runner.acceptance(m.id), "accepted");
+    await Bun.sleep(1000);
+    // A turn could not start for the prompt: the task waits to continue, its workspace where it was.
+    expect(A.runner.queue(m.id)?.then).toEqual({ text: "next", attachments: [], by: "user" });
+    expect(meddleEvents(A, m.id, "landed")).toEqual([]);
+    expect(await read(A.cfg, workspace, "@-")).not.toBe(head);
+
+    A.runner.setHolds({ turns: null, work: null, hosting: null });
+    await until("the prompts", () => userPrompts(A, m.id), ["Reply with the single word ok.", "next"]);
+    expect(meddleEvents(A, m.id, "landed")).toHaveLength(1);
+    await until("the task's state", () => getTask(A.db, m.id)?.state === "idle" && A.runner.liveQuery(m.id) === null, true);
+  } finally {
+    await close();
+  }
+}, 90_000);
+
+test("a task moved while queued is sent it by its new holder", async () => {
+  const { A, B, close } = await twoPoolNodes();
+  const stops = [A, B].map((n) => startApplier({ cfg: n.cfg, db: n.db, pool: n.pool, log: (line) => n.logs.push(line) }));
+  try {
+    await peerReady(A, B);
+    await peerReady(B, A);
+    const P = A.project;
+    pauseTrain(A.db, P.id, "held by the test");
+    await until("A's project in B's roster", () => B.store.row(A.id)?.summary?.projects.some((p) => p.id === P.id) === true, true);
+    const { m } = await taskWithWork(A);
+    await A.runner.accept(m.id, { continue: true, then: { text: "next" } });
+    const head = lineHead(A, P.id, m.id, "a")!;
+
+    await A.runner.moveTo(m.id, B.id, false);
+    await until("the task's state on A", () => getTask(A.db, m.id)?.state, "moved");
+    await until("the task's state on B", () => getTask(B.db, m.id)?.state, "idle");
+    expect(B.runner.queue(m.id)).toEqual({ queuedAt: expect.any(String), project: P.id, then: { text: "next", attachments: [], by: "user" } });
+    expect(listLineRows(B.db, P.id, m.id)[0]).toMatchObject({ holder: B.id, continues: true, then: { text: "next", by: "user" } });
+
+    await pushMain(A, P, head);
+    await until("the prompts on B", () => userPrompts(B, m.id), ["Reply with the single word ok.", "next"], 30_000);
+    expect(meddleEvents(B, m.id, "landed")).toEqual([{ type: "meddle", subtype: "landed", branch: "main", commit: head }]);
+    expect(B.runner.queue(m.id)).toBeNull();
+    // A, which no longer holds it, sends nothing.
+    expect(userPrompts(A, m.id).filter((t) => t === "next")).toEqual([]);
+  } finally {
+    for (const stop of stops) stop();
+    await close();
+  }
+}, 120_000);
+
+test("leaveThen keeps the agent's note only without yours, and only on a task that continues", async () => {
+  const { A, input, close } = await inputNode();
+  try {
+    const P = A.project;
+    // Not queued, or queued plainly: it does not continue.
+    const plain = await taskWithWork(A, "plain");
+    expect(A.runner.leaveThen(plain.m.id, "deploy")).toBe("none");
+    await A.runner.accept(plain.m.id);
+    expect(A.runner.leaveThen(plain.m.id, "deploy")).toBe("none");
+    expect(A.runner.queue(plain.m.id)?.then).toBeNull();
+    await A.runner.unqueue(plain.m.id, UNQUEUED_BY_USER);
+
+    // Yours stands.
+    await A.runner.accept(plain.m.id, { continue: true, then: { text: "yours" } });
+    expect(A.runner.leaveThen(plain.m.id, "deploy")).toBe("yours");
+    expect(A.runner.queue(plain.m.id)?.then).toEqual({ text: "yours", attachments: [], by: "user" });
+    await A.runner.archive(plain.m.id);
+
+    // Without yours, the agent's is kept, and sent as meddle's once the work lands.
+    const { m } = await taskWithWork(A, "agent");
+    await A.runner.accept(m.id, { continue: true });
+    expect(A.runner.queue(m.id)?.then).toBeNull();
+    expect(A.runner.leaveThen(m.id, "deploy")).toBe("kept");
+    expect(A.runner.queue(m.id)?.then).toEqual({ text: "deploy", attachments: [], by: "agent" });
+    const head = lineHead(A, P.id, m.id, "a")!;
+    await pushMain(A, P, head);
+    await until("the agent's note", () => meddleEvents(A, m.id, "then"), [{ type: "meddle", subtype: "then", text: "deploy" }]);
+    await until("the task's state", () => getTask(A.db, m.id)?.state === "idle" && A.runner.liveQuery(m.id) === null, true);
+    expect(userPrompts(A, m.id)).toEqual(["Reply with the single word ok."]);
+    expect(sentTo(input).at(-1)).toBe(`${landedOn("main", head)}\n\ndeploy`);
+    expect(A.runner.queue(m.id)).toBeNull();
+  } finally {
+    await close();
+  }
+}, 120_000);

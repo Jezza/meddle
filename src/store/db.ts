@@ -204,6 +204,9 @@ const ADDED_COLUMNS = [
   { table: "line_rows", column: "queued_at", type: "TEXT" },
   // Whether a queued task continues once its work lands rather than being archived (Accept & continue); NULL for no.
   { table: "line_rows", column: "continues", type: "INTEGER" },
+  // What a task queued to continue is sent once its work has landed (`Then` in src/pool/rows.ts), as JSON; NULL for
+  // nothing. Not `then`, which SQL reserves.
+  { table: "line_rows", column: "then_prompt", type: "TEXT" },
   // The commands each queued task's agent named to run its tests (`ready`), as a JSON object of task id to the tip they
   // were named for and the commands.
   { table: "trains", column: "tests", type: "TEXT NOT NULL DEFAULT '{}'" },

@@ -65,6 +65,18 @@ test("the train's prompt shows as a prompt marked as meddle's; its tools' calls 
   ]);
 });
 
+test("a prompt meddle sends for the agent after landing shows as meddle's", () => {
+  const items = buildThread([
+    { seq: 1, message: { type: "meddle", subtype: "landed", branch: "main", commit: "a".repeat(40) } },
+    { seq: 2, message: { type: "meddle", subtype: "turn_started", at: "", resume: false } },
+    { seq: 3, message: { type: "meddle", subtype: "then", text: "next" } },
+  ]);
+  expect(items).toEqual([
+    { kind: "status", text: `Landed on main at ${"a".repeat(12)}` },
+    { kind: "user", text: "next", attachments: [], by: "meddle" },
+  ]);
+});
+
 test("a task the train took off says why in its conversation", () => {
   const items = buildThread([
     { seq: 1, message: { type: "meddle", subtype: "train_left", reason: "another task builds on this work, so it can't rebase" } },

@@ -96,6 +96,7 @@ export function nodeOf(
     projects: (summary?.projects ?? []).filter((p) => !removed.has(p.id)),
     attachments: summary?.attachments ?? false,
     acceptContinue: summary?.acceptContinue ?? false,
+    acceptThen: summary?.acceptThen ?? false,
     links: summary?.links ?? {},
     lastSeenAt: self ? live.at : heard,
     gone: !self && gone.includes(row.nodeId),

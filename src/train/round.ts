@@ -61,7 +61,8 @@ export class BatchChanged extends Error {
  *   not, since each round decides that afresh), in the queue's order, `tip` being the line's effective head, all of it
  *   as this node's repo has it: once a call of the round's for a task has resolved (a turn, `abandonLeftovers`), what it
  *   changed is in there;
- * - `lines`: the project's line rows (a queued task's is one with `queuedAt`, not archived);
+ * - `lines`: the project's line rows (a queued task's is one with `queuedAt`, not archived; whether it `continues`, and
+ *   what it is sent `then`, go into its prepare turn's prompt);
  * - `title`: how a notice names a task, also one that is no candidate;
  * - `abandonLeftovers`: abandons a task's leftovers (commit ids) where it is, on its holder;
  * - `advance`: moves the branch from `old` to `next` (`advanceBranch`), rejecting with the refusal's text;
@@ -341,7 +342,10 @@ class Round {
     if (!turn && k.leftovers.length === 0) return { kind: "ready", c, needs };
     const prepare = turn
       ? preparePrompt(
-        { main: this.B, rewrite: shape.rewrite, describe: k.toFix.length > 0, conflicted: await this.#changes(k.conflicted) },
+        {
+          main: this.B, rewrite: shape.rewrite, describe: k.toFix.length > 0,
+          conflicted: await this.#changes(k.conflicted), ...afterLanding(s.lines, c.taskId),
+        },
         this.prompt,
       )
       : null;
@@ -558,7 +562,10 @@ class Round {
     const turns: Array<{ c: Candidate; kind: "rebase" | "fix"; rewrite: Rewrite; text: string }> = [];
     const asTurn = (c: Candidate, kind: "rebase" | "fix", rewrite: Rewrite, report?: string) => turns.push({
       c, kind, rewrite,
-      text: preparePrompt({ main, rewrite, describe: true, conflicted: [], ...(report === undefined ? {} : { report }) }, this.prompt),
+      text: preparePrompt({
+        main, rewrite, describe: true, conflicted: [], ...(report === undefined ? {} : { report }),
+        ...afterLanding(lines, c.taskId),
+      }, this.prompt),
     });
     for (const c of toRebase) {
       const { k, shape } = await shapeOf(c);
@@ -669,6 +676,15 @@ function failure(err: unknown, what: string): string {
 
 function messageOf(err: unknown): string {
   return (err instanceof Error ? err.message : String(err)).replace(/\s+/g, " ").trim();
+}
+
+/**
+ * What a prepare turn of task `taskId` is told of what comes after its work lands (`preparePrompt`'s `after`), from its
+ * queued line row in `lines`: nothing unless the task continues, else the text it will be sent (null for none yet).
+ */
+function afterLanding(lines: readonly LineRow[], taskId: string): { after?: { then: string | null } } {
+  const row = lines.find((l) => l.task === taskId && !l.archived && l.queuedAt !== null);
+  return row?.continues === true ? { after: { then: row.then?.text ?? null } } : {};
 }
 
 /** Whether a task's work is to be squashed into one revision. */

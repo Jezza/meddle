@@ -91,7 +91,7 @@ const USAGE = `usage: meddle --version
        meddle task move <id> <node> [--now] | meddle task move <id> --now | meddle task move <id> --cancel
        meddle task archive <id> | meddle task delete <id>
        meddle task restore <id> [--node <id|prefix> | --here]
-       meddle task accept [--continue] <task-id>... | meddle task unqueue <task-id>...
+       meddle task accept [--continue [--then <prompt>]] <task-id>... | meddle task unqueue <task-id>...
        meddle train [<project>] [--follow] | meddle train pause|resume [<project>]
        meddle service install [--dry-run]
        meddle update [--force] [--within <duration>] [<binary>...]
@@ -1554,15 +1554,19 @@ function runsOlder(nodes: readonly { nodeId: string; hostname: string }[], id: s
  * Queues each task on its project's train, on the node holding it; prints `queued <id> on <project>'s train`. A task on a
  * node older than the train is not found at all (`collectTasks`: chord refuses to bind that node's tasks), so the refusal
  * is `no such task: <id> (<node> runs an older meddle: its tasks are not listed)`. With `continues` (`--continue`),
- * each task continues once its work lands rather than being archived.
+ * each task continues once its work lands rather than being archived; with `then` too (`--then`), it is sent that
+ * prompt once its work has landed.
  */
-function taskAccept(texts: string[], continues: boolean): Promise<number> {
+function taskAccept(texts: string[], continues: boolean, then: string | null = null): Promise<number> {
   return eachTask(texts, (text) => withTask(text, async (client, _socket, id, holder, pt) => {
-    // An older holder would drop `continue` and archive the task once its work lands.
-    if (continues && pt.nodes.find((n) => n.nodeId === holder)?.acceptContinue !== true) throw runsOlder(pt.nodes, holder);
+    const node = pt.nodes.find((n) => n.nodeId === holder);
+    // An older holder would drop `continue` and archive the task once its work lands, or drop `then`.
+    if (continues && node?.acceptContinue !== true) throw runsOlder(pt.nodes, holder);
+    if (then !== null && node?.acceptThen !== true) throw runsOlder(pt.nodes, holder);
     const task = await client.get(TaskObject, { id });
     try {
-      await task.accept(continues ? { continue: true } : {});
+      const prompt = then === null ? {} : { then: { text: then, attachments: [] } };
+      await task.accept(continues ? { continue: true, ...prompt } : {});
       // Accepted, so it has the one project that accept handles.
       console.log(`queued ${id} on ${task.manifest.value.projects[0]?.name ?? "its project"}'s train`);
     } finally {
@@ -1925,6 +1929,27 @@ function projectAddArgs(args: string[]): { source: string; name: string | undefi
 }
 
 /**
+ * `task accept`'s arguments: `--continue` first, if at all, then `--then <prompt>`, then one or more task ids. Null for
+ * a usage error; `problem` for `--then` without `--continue`.
+ */
+function taskAcceptArgs(
+  rest: string[],
+): { continues: boolean; then: string | null; ids: string[] } | { problem: string } | null {
+  const continues = rest[0] === "--continue";
+  let at = continues ? 1 : 0;
+  let then: string | null = null;
+  if (rest[at] === "--then") {
+    if (at + 1 >= rest.length) return null;
+    then = rest[at + 1]!;
+    at += 2;
+  }
+  const ids = rest.slice(at);
+  if (ids.length === 0 || ids.some((t) => t.startsWith("--"))) return null;
+  if (then !== null && !continues) return { problem: "--then needs --continue" };
+  return { continues, then, ids };
+}
+
+/**
  * `[<prompt>]` (the words that are not options, joined by spaces; none for a task that waits for one), `--title <t>`,
  * `--project <id|name>` (repeatable, one each), each optionally followed by its `--rev <rev>` and `--edit` (once each),
  * and at most one of `--node <id|prefix>` and `--here` (neither: `auto`). With no `--project` at all, `--rev` and
@@ -2080,11 +2105,13 @@ function route(args: string[]): (() => Promise<number>) | null {
     return () => taskMove(rest[0]!, rest[1]!, rest.length === 3);
   }
   if (command === "task" && sub === "archive" && rest.length === 1) return () => taskArchive(rest[0]!);
-  if (command === "task" && sub === "accept" && rest[0] === "--continue" && rest.length >= 2 && rest.slice(1).every((t) => !t.startsWith("--"))) {
-    return () => taskAccept(rest.slice(1), true);
+  if (command === "task" && sub === "accept") {
+    const parsed = taskAcceptArgs(rest);
+    if (parsed !== null && "problem" in parsed) return async () => (console.error(`meddle: ${parsed.problem}`), 2);
+    if (parsed !== null) return () => taskAccept(parsed.ids, parsed.continues, parsed.then);
   }
-  if (command === "task" && (sub === "accept" || sub === "unqueue") && rest.length >= 1 && rest.every((t) => !t.startsWith("--"))) {
-    return () => (sub === "accept" ? taskAccept(rest, false) : taskUnqueue(rest));
+  if (command === "task" && sub === "unqueue" && rest.length >= 1 && rest.every((t) => !t.startsWith("--"))) {
+    return () => taskUnqueue(rest);
   }
   if (command === "task" && sub === "restore" && rest.length >= 1 && !rest[0]!.startsWith("--")) {
     const where = whereArgs(rest.slice(1));

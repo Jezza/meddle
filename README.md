@@ -443,7 +443,7 @@ bun run src/cli.ts task move <task-id> <node> [--now]   # moves the task to anot
 bun run src/cli.ts task archive <task-id>   # takes an idle task's folder off its node, keeps its log
 bun run src/cli.ts task restore <task-id> [--node <id|prefix> | --here]   # brings an archived task back, here or on another node
 bun run src/cli.ts task delete <task-id>    # deletes an archived or moved task's log and archive
-bun run src/cli.ts task accept <task-id>...   # queues tasks on their project's merge train, which lands their work on its default branch
+bun run src/cli.ts task accept [--continue [--then <prompt>]] <task-id>...   # queues tasks on their project's merge train, which lands their work on its default branch
 bun run src/cli.ts task unqueue <task-id>...   # takes tasks off the train again
 bun run src/cli.ts train [<project>] [--follow]   # shows a project's train: its queue, and the round under way
 bun run src/cli.ts train pause|resume [<project>]   # holds the train, or lets it carry on
@@ -844,6 +844,11 @@ commands and write no descriptions; a checkout sees the result on its next `jj g
 The words: **Accept** is the button, **Queued** is the state between the button and the landing, and **Accepted**
 keeps the meaning it has below: a branch contains the task's work, so the task is archived. Accept leads to Accepted
 but can fall through: a task whose change no longer makes sense on the branch leaves the train instead.
+
+With `--continue` (Accept & continue in the dashboard) the task is not archived once its work lands: its workspace
+becomes a new change on the landed commit, and it stays open. With `--then <prompt>` too, it is sent that prompt once
+its work has landed, as a prompt of yours; without one, its agent may leave itself one in its prepare turn. The prompt
+goes with the queue: a task that leaves it without landing is never sent it.
 
 An idle or a running task can be accepted: a running one waits in the queue until its turn ends. Accepting a task that
 is queued changes nothing. Accept is refused for a task that:
@@ -1502,6 +1507,11 @@ tasks. A task whose work a pushed branch contains in only some of its projects s
 Projects adds a project from a folder on this node or a URL; it builds the service repo but cannot make the folder a
 checkout, for which the form points you to `meddle project add` on the command line. A node's page (from Nodes) shows its meddle and Claude Code versions, token, task root, resources and tasks while
 it is online, and what the roster last recorded of it (and when it was last seen) while it is not.
+
+Accept & continue (under Accept's ▾ in a task's header) takes what the composer holds, its text and files, as the
+prompt the task is sent once its work has landed, and empties the composer; with nothing there it sends none. Until
+the work lands that prompt shows with the queued ones (one the task's agent left itself is marked as meddle's), and
+Unqueue puts yours back into the composer.
 
 A project's train page (the train's icon on the project's line in the sidebar, or a queued task's, which highlights
 that task's row) shows what is live of its train, as its home, which runs it, has it, in two columns. It is for

@@ -26,6 +26,8 @@ const edited = (n: number, text: string) => LINES.map((l, i) => (i === n - 1 ? `
 type Task = {
   id: string; title: string; size: number; base: string[]; queued: boolean; archived: boolean; sitting: boolean;
   tests: { tip: string; tests: string[] } | null;
+  /** Accepted to continue, and the text it is sent once its work lands (null for nothing). */
+  continues?: { then: string | null };
 };
 
 /** What a train turn does in the repo, and how it ends (`done` when it says nothing). */
@@ -107,7 +109,9 @@ async function fixture() {
       for (const t of tasks.values()) {
         rows.push({
           project: "p", task: t.id, name: "p", holder: "h", epoch: 0, seq: 1, commit: await tipOf(t.id), base: t.base,
-          archived: t.archived, queuedAt: t.queued ? "2026-11-18T10:00:00.000Z" : null, continues: false,
+          archived: t.archived, queuedAt: t.queued ? "2026-11-18T10:00:00.000Z" : null,
+          continues: t.queued && t.continues !== undefined,
+          then: t.queued && t.continues?.then != null ? { text: t.continues.then, attachments: [], by: "user" } : null,
         });
       }
       return rows;
@@ -428,6 +432,28 @@ test("a task of several revisions gets a prepare turn and lands as one", async (
   expect(saved).toEqual([["t1", ["bun test test/two.test.ts"]]]);
   expect(result).toEqual({ landed: tip, again: false, paused: null });
   expect(advances).toEqual([[B, tip]]);
+});
+
+test("a task that continues after landing is told so in its prepare turn, with what it will be sent", async () => {
+  const { B, on, task, run, turns, satOut } = await fixture();
+  await task("t1", await on(B, "fix one", { "f.txt": edited(1, "ONE") }), { size: 2, tests: null, continues: { then: null } });
+  await task("t2", await on(B, "fix seven", { "f.txt": edited(7, "SEVEN") }), { tests: null, continues: { then: "deploy" } });
+  await task("t3", await on(B, "add g", { "g.txt": "more g\n" }), { tests: null });
+
+  expect((await run()).landed).not.toBeNull();
+  expect(satOut).toEqual([]);
+  const after = (then: string | null) => preparePrompt({ main: B, rewrite: "squash", describe: true, conflicted: [], after: { then } }, DESCRIBE);
+  expect(turns.slice(0, 3).map((t) => [t.taskId, t.text])).toEqual([["t1", after(null)], ["t2", after("deploy")], ["t3", prepare(B)]]);
+});
+
+test("a rebase turn of a task that continues after landing is told so too", async () => {
+  const { tasks, run, turns, fresh } = await movedOn();
+  tasks.get("t2")!.continues = { then: "deploy" };
+  await run();
+  expect(turns).toEqual([{
+    taskId: "t2", kind: "rebase",
+    text: preparePrompt({ main: fresh, rewrite: "squash", describe: true, conflicted: [], after: { then: "deploy" } }, DESCRIBE),
+  }]);
 });
 
 test("a task without a test list for its tip is prepared, and the merge agent gets the list it named", async () => {

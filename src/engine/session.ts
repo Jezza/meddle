@@ -41,6 +41,11 @@ export type MeddleEvent =
   /** The task's work landed on `branch` at `commit`, and the task continues there (Accept & continue). */
   | { type: "meddle"; subtype: "landed"; branch: string; commit: string }
   /**
+   * The prompt the task's agent left for after its work landed (`ready`'s `then`), logged in place of a user prompt as
+   * meddle sends it once the work has landed (`runTurn`): shown as meddle's.
+   */
+  | { type: "meddle"; subtype: "then"; text: string }
+  /**
    * A message from another task's agent, logged as the turn's Claude Code takes it from its socket (Claude Code does
    * not echo it): `uuid` is the one it was written with.
    */
@@ -187,6 +192,11 @@ export type RunTurnArgs = {
    * user prompt.
    */
   train?: { kind: TrainTurnKind; after: number };
+  /**
+   * `prompt` is the one the task's agent left for after its work landed, which meddle sends: logged as meddle's
+   * (`then`), not as a user prompt.
+   */
+  then?: boolean;
   /** Who wrote `prompt` (`HUMAN` for a person), as Claude Code is told; no origin when not given. */
   origin?: SDKMessageOrigin;
   db: Database;
@@ -205,8 +215,8 @@ export type RunTurnArgs = {
 /**
  * Starts one Claude Code turn and returns its handle at once. `done` records every message, and
  * resolves with the `result` once the child has gone (so a later `resume` never races it). The turn's own prompt is
- * logged as written, with its attachments' refs (a train turn's as meddle's `train_turn`), and Claude Code is sent
- * `content` for it.
+ * logged as written, with its attachments' refs (a train turn's as meddle's `train_turn`, the agent's own for after
+ * landing as meddle's `then`), and Claude Code is sent `content` for it.
  *
  * Prompts pushed into `queue` while the turn runs steer it: each is logged (`promptEvent`, with its uuid) when Claude
  * Code takes it, which it does into the running turn or, after that turn's `result`, as a turn of its own (an `init`,
@@ -243,9 +253,10 @@ export function runTurn(args: RunTurnArgs): {
   }
   record({ type: "meddle", subtype: "turn_started", at: new Date().toISOString(), resume: input.resume });
   if (args.prompt !== undefined) {
-    record(args.train === undefined
-      ? promptEvent(args.prompt, uuid!)
-      : { type: "meddle", subtype: "train_turn", kind: args.train.kind, text: args.prompt.text, after: args.train.after });
+    record(args.train !== undefined
+      ? { type: "meddle", subtype: "train_turn", kind: args.train.kind, text: args.prompt.text, after: args.train.after }
+      : args.then === true ? { type: "meddle", subtype: "then", text: args.prompt.text }
+      : promptEvent(args.prompt, uuid!));
   }
 
   const canUseTool: CanUseTool = (toolName, toolInput, options) => args.approvals.ask({
