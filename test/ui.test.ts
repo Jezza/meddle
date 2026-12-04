@@ -5,7 +5,7 @@ import { hashOf, viewOf } from "../src/dashboard/ui/routes";
 import { agentCounts, foldedLine, panelRows, rootOf, toolCount } from "../src/dashboard/ui/agents-model";
 import type { AgentEntry } from "../src/state/contracts";
 import { ago, archivedCount, groupTasks, homeTask, moveChoices, nodeLineText, projectLines, restoreBlocked, uniqueTasks, usageShort, type TaskEntry } from "../src/dashboard/ui/sidebar-model";
-import { mergeStatus, pausedText, queuedChip, resumeLabel, trainColumns, trainError, trainOffer, type TrainView } from "../src/dashboard/ui/train-model";
+import { headActions, mergeStatus, pausedText, queuedChip, resumeLabel, trainColumns, trainError, trainOffer, type TrainView } from "../src/dashboard/ui/train-model";
 import { highlight, renderMarkdown, renderPrompt } from "../src/dashboard/ui/markdown";
 import { blinded, buildAlert, buildAlerts, draining, failureText, participantLines, timeLeft, waits } from "../src/dashboard/ui/update-model";
 import { nodeDot } from "../src/dashboard/ui/common";
@@ -866,6 +866,18 @@ test("trainOffer: Accept for an idle or running task, Unqueue for a queued one, 
   expect(t({ projects: 0 })).toBeNull();
   expect(t({ projects: 0, state: "running" })).toBeNull();
   expect(t({ projects: 2 })).toBe("accept");
+});
+
+test("headActions: rename, view, retry and archive show as the header showed them", () => {
+  const h = (over: Partial<Parameters<typeof headActions>[0]>) => headActions({ state: "idle", pendingCount: 0, moving: false, changesOn: false, ...over });
+  expect(h({})).toEqual({ rename: true, view: true, retry: true, archive: true });
+  // a running turn retries only with nothing pending, and archives not at all
+  expect(h({ state: "running" })).toMatchObject({ retry: true, archive: false });
+  expect(h({ state: "running", pendingCount: 1 }).retry).toBe(false);
+  expect(h({ state: "waiting", pendingCount: 1 }).retry).toBe(false);
+  expect(h({ state: "archived" })).toEqual({ rename: false, view: true, retry: false, archive: false });
+  expect(h({ moving: true })).toMatchObject({ rename: false, retry: false, archive: false });
+  expect(h({ changesOn: true }).view).toBe(false);
 });
 
 test("mergeStatus: what the merge task's card says it is doing", () => {

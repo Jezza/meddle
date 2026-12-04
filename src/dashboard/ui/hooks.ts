@@ -445,6 +445,21 @@ export function useTick(ms: number | null) {
   }, [ms]);
 }
 
+/** A phone's width: the sidebar becomes a drawer, and the task page's head and bar lean. */
+export const NARROW = "(max-width: 760px)";
+
+/** Whether the page is as narrow as a phone (`NARROW`), again whenever that changes (a turn, a resize). */
+export function useNarrow(): boolean {
+  const [narrow, setNarrow] = useState(() => matchMedia(NARROW).matches);
+  useEffect(() => {
+    const media = matchMedia(NARROW);
+    const change = () => setNarrow(media.matches);
+    media.addEventListener("change", change);
+    return () => media.removeEventListener("change", change);
+  }, []);
+  return narrow;
+}
+
 /** A switch remembered per browser under `key` (`store`); off where it never was, or storage is out of reach. */
 export function stored(key: string): boolean {
   try {

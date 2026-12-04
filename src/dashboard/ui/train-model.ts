@@ -1,5 +1,5 @@
-// What the train page and the Accept buttons decide without a DOM: a project's train as the page's two columns, and
-// what a task offers the train. Pure: no Preact.
+// What the train page and the Accept buttons decide without a DOM: a project's train as the page's two columns, what a
+// task offers the train, and which of the task head's other actions show. Pure: no Preact.
 import type { TrainView } from "../../train/surface";
 
 export type { TrainView };
@@ -104,4 +104,22 @@ export function trainOffer(t: { state: string; queued: boolean | null; merge: bo
   if (t.merge || t.moving || t.queued === null || t.projects === 0) return null;
   if (t.queued) return t.state === "idle" || t.state === "running" || t.state === "waiting" ? "unqueue" : null;
   return t.state === "idle" || t.state === "running" ? "accept" : null;
+}
+
+/** Which of the task head's other actions show: Rename, the view, Retry and Archive. */
+export type HeadActions = { rename: boolean; view: boolean; retry: boolean; archive: boolean };
+
+/**
+ * Rename for a task not archived, moving or moved; the view while the thread shows (`changesOn` false); Retry for a
+ * live task with nothing waiting on you (a parked turn) or an idle one (its last turn interrupted or failed); Archive for
+ * an idle task. Neither Retry nor Archive while it moves.
+ */
+export function headActions(t: { state: string; pendingCount: number; moving: boolean; changesOn: boolean }): HeadActions {
+  const live = t.state === "running" || t.state === "waiting";
+  return {
+    rename: t.state !== "archived" && !t.moving && t.state !== "moved",
+    view: !t.changesOn,
+    retry: (live ? t.pendingCount === 0 : t.state === "idle") && !t.moving,
+    archive: t.state === "idle" && !t.moving,
+  };
 }

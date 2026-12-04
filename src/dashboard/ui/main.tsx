@@ -5,7 +5,7 @@ import type { Host, Ref } from "@earendil-works/chord";
 import { type ComponentChildren, render } from "preact";
 import { useEffect, useMemo, useState } from "preact/hooks";
 import { NodeObject, PoolObject, ProjectObject, type Notification } from "../../state/contracts";
-import { bareClientHost, Hosts, NODES_KEY, rememberedNodes, selfUpstream, store, stored, useAction, useObject, useValue } from "./hooks";
+import { bareClientHost, Hosts, NODES_KEY, rememberedNodes, selfUpstream, store, stored, useAction, useNarrow, useObject, useValue } from "./hooks";
 import { BuildAlerts, Nav, PaneHead, type PoolRef, RemovedProjects } from "./common";
 import { NewTask } from "./NewTask";
 import { NodePage } from "./NodePage";
@@ -99,7 +99,6 @@ function startEarly(): Early | null {
 const early = startEarly();
 hostsInUse = early?.hosts ?? null;
 
-const NARROW = "(max-width: 760px)";
 const SIDEBAR_KEY = "meddle.sidebar.hidden";
 /** Whether the sidebar's Archived section is open: the shell holds the archived tasks for it only then. */
 const ARCHIVED_OPEN_KEY = "meddle.sidebar.archived";
@@ -149,13 +148,7 @@ function Shell({ host, pool, node, view, notice, connected }: {
   // A node's host was dropped, its backoff ended or it is incompatible: render again, so the views ask anew.
   const [, tick] = useState(0);
   useEffect(() => hosts.onChange(() => tick((n) => n + 1)), [hosts]);
-  const [narrow, setNarrow] = useState(() => matchMedia(NARROW).matches);
-  useEffect(() => {
-    const media = matchMedia(NARROW);
-    const change = () => setNarrow(media.matches);
-    media.addEventListener("change", change);
-    return () => media.removeEventListener("change", change);
-  }, []);
+  const narrow = useNarrow();
   const [hidden, setHidden] = useState(() => stored(SIDEBAR_KEY));
   const [drawer, setDrawer] = useState(false);
   const open = narrow ? drawer : !hidden;

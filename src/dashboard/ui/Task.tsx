@@ -9,7 +9,7 @@ import { type Dispatch, type StateUpdater, useContext, useEffect, useLayoutEffec
 import type { Attachment, PeerFrom, Prompt } from "../../blobs/attachment";
 import { type AgentEntry, type Live as LiveState, NodeObject, SessionObject, TaskObject } from "../../state/contracts";
 import { shortId } from "../../pool/ids";
-import { errorText, type Hosts, storedView, storeView, useAction, useDraft, useNow, useObject, useTick, useValue } from "./hooks";
+import { errorText, type Hosts, storedView, storeView, useAction, useDraft, useNarrow, useNow, useObject, useTick, useValue } from "./hooks";
 import { AgentsPanel } from "./Agents";
 import { agentSeconds, rootOf, toolCount } from "./agents-model";
 import { draftAttachments, readyToSend } from "./attach-model";
@@ -24,7 +24,7 @@ import { renderMarkdown, renderPrompt } from "./markdown";
 import { hashOf } from "./routes";
 import { ago, type ProjectLine, projectLines, restoreBlocked } from "./sidebar-model";
 import { useOptionalValue } from "./sources";
-import { trainOffer } from "./train-model";
+import { headActions, trainOffer } from "./train-model";
 import { UsageMeter } from "./Usage";
 import { contextMeter, readAgo, windowMeter } from "./usage-model";
 import {
@@ -220,6 +220,11 @@ function TaskHead({ task, nodes, nodeId, title, state, pendingCount, moving, par
   const [acceptAt, setAcceptAt] = useState<Anchor | null>(null);
   /** Where the view menu opens, while it is open. */
   const [viewAt, setViewAt] = useState<Anchor | null>(null);
+  /** Where the ⋯ menu opens, while it is open: a phone's Rename, Copy id, view, Retry and Archive. */
+  const [moreAt, setMoreAt] = useState<Anchor | null>(null);
+  const narrow = useNarrow();
+  // Widened past a phone, the ⋯ button is gone: its menu goes with it.
+  useEffect(() => { if (!narrow) setMoreAt(null); }, [narrow]);
   const action = useAction();
   const archived = state === "archived";
   // Nothing to land: no change of the task's own is off the default branch (its work landed, or it has none yet).
@@ -229,7 +234,13 @@ function TaskHead({ task, nodes, nodeId, title, state, pendingCount, moving, par
   const live = state === "running" || state === "waiting";
   const stateText = pendingCount > 0 ? "waiting on you" : state;
   const offer = trainOffer({ state, queued: queue === undefined ? null : queue !== null, merge, moving, projects });
+  const shows = headActions({ state, pendingCount, moving, changesOn: changes?.on === true });
   const remove = () => action.run(() => deleteTask(task, title, true));
+  const id = task.manifest.value.id;
+  const retry = () => action.run(() => task.retry({}));
+  const archive = () => action.run(() => task.archive({}));
+  /** Closes the ⋯ menu, then does what was picked in it. */
+  const picked = (then: () => void) => () => { setMoreAt(null); then(); };
   return (
     <PaneHead>
       <div class="task-title">
@@ -237,9 +248,9 @@ function TaskHead({ task, nodes, nodeId, title, state, pendingCount, moving, par
           ? <RenameInput value={title} onDone={() => setRenaming(false)} onSave={(t) => action.run(() => task.rename({ title: t }))} />
           : <>
             <strong title={title}>{title}</strong>
-            {!archived && !moving && state !== "moved" && <button class="icon" title="Rename" onClick={() => setRenaming(true)}>✎</button>}
+            {shows.rename && !narrow && <button class="icon" title="Rename" onClick={() => setRenaming(true)}>✎</button>}
           </>}
-        <CopyId id={task.manifest.value.id} shown="" />
+        {!narrow && <CopyId id={id} shown="" />}
         <StateDot state={state} waiting={pendingCount > 0} />
         <span class="muted state-text">{stateText}</span>
         {partly && (
@@ -254,6 +265,9 @@ function TaskHead({ task, nodes, nodeId, title, state, pendingCount, moving, par
           </a>
         )}
       </div>
+      {narrow && (
+        <button class="icon more" title="More" aria-haspopup="menu" onClick={(e) => setMoreAt({ el: e.currentTarget })}><Iconoir name="more" /></button>
+      )}
       <div class="head-actions">
         {action.error !== null && <span class="error" title={action.error}>{action.error}</span>}
         {changes !== null && (
@@ -264,20 +278,16 @@ function TaskHead({ task, nodes, nodeId, title, state, pendingCount, moving, par
               href={hashOf({ name: "task", nodeId, id: task.manifest.value.id, tab: "changes" })}>Changes{changes.count > 0 && ` ${changes.count}`}</a>
           </nav>
         )}
-        {!changes?.on && (
+        {shows.view && !narrow && (
           <button class={`view${view !== "compact" ? " on" : ""}`} title="View" aria-haspopup="menu" onClick={(e) => setViewAt({ el: e.currentTarget })}>
             <Iconoir name="eye" />
           </button>
         )}
         {live && <button disabled={moving || action.busy} onClick={() => action.run(() => task.interrupt({}))}>■ Interrupt</button>}
         {/* Retry runs a parked turn (one that crashed the node too often) again, or carries on an idle task's last turn (interrupted or failed). */}
-        {(live ? pendingCount === 0 : state === "idle") && !moving && (
-          <button disabled={action.busy} onClick={() => action.run(() => task.retry({}))}>↻ Retry</button>
-        )}
+        {shows.retry && !narrow && <button disabled={action.busy} onClick={retry}>↻ Retry</button>}
         {/* Only an idle task archives; the node says why it refuses one (queued prompts, a home offline, …). */}
-        {state === "idle" && !moving && (
-          <button disabled={action.busy} onClick={() => action.run(() => task.archive({}))}>▣ Archive</button>
-        )}
+        {shows.archive && !narrow && <button disabled={action.busy} onClick={archive}>▣ Archive</button>}
         {/* Unlike Archive, Accept also shows while a turn runs: a running task waits in the queue until its turn ends. */}
         {offer === "accept" && (
           <span class="accept-split">
@@ -306,6 +316,24 @@ function TaskHead({ task, nodes, nodeId, title, state, pendingCount, moving, par
               <span class="menu-label">{label}</span>
             </button>
           ))}
+        </Popover>
+      )}
+      {moreAt !== null && (
+        <Popover anchor={moreAt} onClose={() => setMoreAt(null)} wide>
+          {shows.rename && <MenuItem onClick={picked(() => setRenaming(true))}>Rename</MenuItem>}
+          <MenuItem meta={id} onClick={picked(() => void copyText(id))}>Copy id</MenuItem>
+          {shows.view && <>
+            <div class="menu-sep" />
+            <div class="menu-head">View</div>
+            <div class="menu-seg">
+              {VIEWS.map(([v, label]) => (
+                <button key={v} class={v === view ? "on" : ""} onClick={picked(() => onView(v))}>{label}</button>
+              ))}
+            </div>
+          </>}
+          {(shows.retry || shows.archive) && <div class="menu-sep" />}
+          {shows.retry && <MenuItem disabled={action.busy} onClick={picked(() => void retry())}>↻ Retry</MenuItem>}
+          {shows.archive && <MenuItem disabled={action.busy} onClick={picked(() => void archive())}>▣ Archive</MenuItem>}
         </Popover>
       )}
       {acceptAt !== null && (
@@ -1433,7 +1461,10 @@ function CopyId({ id, shown = id }: { id: string; shown?: string }) {
 
 const PERMISSION_MODES: readonly PermissionMode[] = ["default", "acceptEdits", "bypassPermissions", "plan", "dontAsk", "auto"];
 
-/** The task's permission mode, then its model and effort (the pool's defaults where it chose none). */
+/**
+ * The task's permission mode, then its model and effort (the pool's defaults where it chose none); on a phone, the mode
+ * is in the model's menu.
+ */
 function Settings({ task, node, pool, disabled }: { task: TaskRef; node: NodeRef; pool: PoolRef; disabled: boolean }) {
   const models = useValue(node.models);
   const defaults = useValue(pool.defaults);
@@ -1448,19 +1479,22 @@ function Settings({ task, node, pool, disabled }: { task: TaskRef; node: NodeRef
   const [pickedMode, setPickedMode] = useState<PermissionMode | null>(null);
   useEffect(() => setPickedMode(null), [permissionMode]);
   const mode = pickedMode ?? permissionMode;
+  const narrow = useNarrow();
+  const pickMode = (next: PermissionMode) => {
+    setPickedMode(next);
+    void action.run(() => task.setPermissionMode({ mode: next })).then((ok) => { if (!ok) setPickedMode(null); });
+  };
   return (
     <>
       {action.error !== null && <span class="error" title={action.error}>!</span>}
-      <select class="pill" title="Permission mode" disabled={disabled} value={mode ?? ""} onChange={(e) => {
-        const next = e.currentTarget.value as PermissionMode;
-        setPickedMode(next);
-        void action.run(() => task.setPermissionMode({ mode: next })).then((ok) => { if (!ok) setPickedMode(null); });
-      }}>
-        {mode === null && <option value="">mode</option>}
-        {PERMISSION_MODES.map((m) => <option key={m} value={m}>{m}</option>)}
-      </select>
+      {!narrow && (
+        <select class="pill" title="Permission mode" disabled={disabled} value={mode ?? ""} onChange={(e) => pickMode(e.currentTarget.value as PermissionMode)}>
+          {mode === null && <option value="">mode</option>}
+          {PERMISSION_MODES.map((m) => <option key={m} value={m}>{m}</option>)}
+        </select>
+      )}
       <ModelPicker models={models} model={pickedModel ?? model ?? defaults.model} effort={pickedEffort ?? effort ?? defaults.effort}
-        disabled={disabled}
+        disabled={disabled} mode={narrow ? { value: mode, modes: PERMISSION_MODES, onMode: pickMode } : undefined}
         onModel={(next) => {
           setPickedModel(next);
           void action.run(() => task.setModel({ model: next })).finally(() => setPickedModel(null));

@@ -1,4 +1,5 @@
 // What several views share: the pool's reference type, menus, state dots, the move and restore menus.
+import type { PermissionMode } from "@anthropic-ai/claude-agent-sdk";
 import type { Ref } from "@earendil-works/chord";
 import type { ComponentChildren } from "preact";
 import { createContext } from "preact";
@@ -292,11 +293,14 @@ function modelChoices(listed: readonly Model[], current: string): readonly Model
 }
 
 /**
- * A model and effort as one pill (`✦ Opus · medium`); it opens the models, each with its description, and the efforts
- * the picked one takes. Picking the model already picked changes nothing; an effort the new model lacks is kept.
+ * A model and effort as one pill (`✦ Opus · medium`); it opens the models, each with its description, the efforts the
+ * picked one takes, and when given `mode`, the permission modes. Picking the model already picked changes nothing; an
+ * effort the new model lacks is kept.
  */
-export function ModelPicker({ models, model, effort, disabled = false, onModel, onEffort }: {
+export function ModelPicker({ models, model, effort, disabled = false, onModel, onEffort, mode }: {
   models: readonly Model[]; model: string; effort: string; disabled?: boolean; onModel(model: string): void; onEffort(effort: string): void;
+  /** The permission mode (null before the session reports one) and the modes to pick from: a phone's, whose bar has no room for them. */
+  mode?: { value: string | null; modes: readonly PermissionMode[]; onMode(mode: PermissionMode): void };
 }) {
   const [at, setAt] = useState<Anchor | null>(null);
   const choices = modelChoices(models, model);
@@ -323,6 +327,17 @@ export function ModelPicker({ models, model, effort, disabled = false, onModel, 
               <div class="menu-seg">
                 {EFFORT_LEVELS.map((l) => (
                   <button key={l} class={l === effort ? "on" : ""} disabled={!current.efforts.includes(l)} onClick={() => { if (l !== effort) onEffort(l); }}>{l}</button>
+                ))}
+              </div>
+            </>
+          )}
+          {mode !== undefined && (
+            <>
+              <div class="menu-sep" />
+              <div class="menu-head">Permission mode</div>
+              <div class="menu-seg grid">
+                {mode.modes.map((m) => (
+                  <button key={m} class={m === mode.value ? "on" : ""} onClick={() => { if (m !== mode.value) mode.onMode(m); }}>{m}</button>
                 ))}
               </div>
             </>
