@@ -34,6 +34,7 @@ import { allWaitingHeadRows, listHeadRows } from "./pool/heads";
 import { scopeLines } from "./scopes/lines";
 import { pluginRunner } from "./plugins";
 import { isTrainEvent, resultError, tokenFaultNotice, tokenFaultOf } from "./engine/session";
+import { answersFor, pendingQuestion, questionText } from "./question";
 import { PoolObject, ProfileObject, ProjectObject, RemovedProjectsObject } from "./state/contracts";
 import { createNodeHost, NodeObject, SessionObject, TaskObject } from "./state/host";
 import { openDb } from "./store/db";
@@ -86,7 +87,7 @@ const USAGE = `usage: meddle --version
        meddle checkout <id|name> [<dir>]
        meddle task new [<prompt>] [--title <t>] [--project <id|name> [--rev <rev>] [--edit]]... [--node <id|prefix> | --here]
        meddle task list [--archived] [--json]
-       meddle task prompt <id> <text> | meddle task retry <id>
+       meddle task prompt <id> <text> | meddle task answer <id> <answer>... | meddle task retry <id>
        meddle task move <id> <node> [--now] | meddle task move <id> --now | meddle task move <id> --cancel
        meddle task archive <id> | meddle task delete <id>
        meddle task restore <id> [--node <id|prefix> | --here]
@@ -375,7 +376,7 @@ async function runnerDeps(cfg: NodeConfig, env = process.env): Promise<RunnerDep
     });
   }
   const extraEnv: Record<string, string> = {};
-  for (const name of ["MEDDLE_FIXTURE", "MEDDLE_FIXTURE_STALL", "MEDDLE_FIXTURE_MEMORY", "MEDDLE_FIXTURE_BY_TOKEN", "MEDDLE_FIXTURE_RESULTS_MS", "MEDDLE_FIXTURE_LATER_RESULTS_MS"]) {
+  for (const name of ["MEDDLE_FIXTURE", "MEDDLE_FIXTURE_STALL", "MEDDLE_FIXTURE_MEMORY", "MEDDLE_FIXTURE_BY_TOKEN", "MEDDLE_FIXTURE_RESULTS_MS", "MEDDLE_FIXTURE_LATER_RESULTS_MS", "MEDDLE_FIXTURE_INPUT"]) {
     const value = env[name];
     if (value !== undefined) extraEnv[name] = value;
   }
@@ -1250,9 +1251,15 @@ function taskPrompt(text: string, prompt: string, wait: boolean): Promise<number
 async function promptOn(client: Host, socket: WebSocket, id: string, text: string, wait: boolean): Promise<number> {
   {
     const task = await client.get(TaskObject, { id });
+    // Waiting on a question already: the text is not sent (it would wait behind the answer), the question is printed.
+    const waiting = pendingQuestion(task.pending.value);
+    if (waiting !== null) {
+      process.stdout.write(questionText(id, waiting.questions));
+      return QUESTION_STATUS;
+    }
     const session = await client.get(SessionObject, { taskId: id });
     let printed = session.window.value.at(-1)?.seq ?? 0;
-    const finished = Promise.withResolvers<"done" | "queued" | "taken">();
+    const finished = Promise.withResolvers<"done" | "queued" | "taken" | "question">();
     finished.promise.catch(() => {}); // a failed prompt leaves it unawaited when the socket then closes
     socket.addEventListener("close", () => finished.reject(new Error("the node closed the connection")));
     /** This attempt's messages reported a token fault: its error `result` waits for the node's `token_fault`. */
@@ -1308,8 +1315,18 @@ async function promptOn(client: Host, socket: WebSocket, id: string, text: strin
       finished.reject(provisional ?? new Error("the turn failed"));
     };
     let busy = false;
+    /** A question the task comes to wait on: printed, and the command stops. */
+    let stopped = false;
+    const asked = () => {
+      const question = pendingQuestion(task.pending.value);
+      if (question === null || stopped) return;
+      stopped = true;
+      process.stdout.write(questionText(id, question.questions));
+      finished.resolve("question");
+    };
     const unsubscribe = [
       session.window.subscribe(follow),
+      task.pending.subscribe(asked),
       task.state.subscribe((state) => {
         // Gone before a `result`: the text went with the task.
         if (state === "moved") finished.resolve("queued");
@@ -1326,13 +1343,19 @@ async function promptOn(client: Host, socket: WebSocket, id: string, text: strin
       follow(backlog);
       const state = task.state.value;
       if (state === "moving" || state === "receiving" || task.move.value !== null) finished.resolve("queued");
-      if ((await finished.promise) === "queued") console.log(QUEUED_FOR_MOVE);
+      asked();
+      const end = await finished.promise;
+      if (end === "queued") console.log(QUEUED_FOR_MOVE);
+      if (end === "question") return QUESTION_STATUS;
     } finally {
       for (const stop of unsubscribe) stop();
     }
     return 0;
   }
 }
+
+/** What `task watch` and `task prompt` exit with when the task waits on a question (2 is a usage error). */
+const QUESTION_STATUS = 3;
 
 /** The states in which a task's turn may still be going: `task watch` follows it until the task leaves them. */
 const TURN_STATES: readonly string[] = ["running", "waiting", "moving", "receiving"];
@@ -1374,7 +1397,7 @@ function taskWatch(text: string, json: boolean): Promise<number> {
   return withTask(text, async (client, socket, id) => {
     const task = await client.get(TaskObject, { id });
     const session = await client.get(SessionObject, { taskId: id });
-    const finished = Promise.withResolvers<void>();
+    const finished = Promise.withResolvers<number>();
     finished.promise.catch(() => {});
     socket.addEventListener("close", () => finished.reject(new Error("the node closed the connection")));
     let printed = 0;
@@ -1403,21 +1426,44 @@ function taskWatch(text: string, json: boolean): Promise<number> {
       if (end !== null) return finished.reject(new Error(end));
       const result = turn.findLast(({ message }) => (message as { type?: unknown }).type === "result")?.message as { result?: unknown };
       if (!json && typeof result.result === "string") console.log(result.result);
-      finished.resolve();
+      finished.resolve(0);
+    };
+    /** A question the task waits on: printed (as one `question` line with `json`), and the watch stops. */
+    const asked = () => {
+      const question = pendingQuestion(task.pending.value);
+      if (question === null || settled) return;
+      settled = true;
+      if (json) console.log(JSON.stringify({ type: "question", ...question }));
+      else process.stdout.write(questionText(id, question.questions));
+      finished.resolve(QUESTION_STATUS);
     };
     follow(latestTurn(session.window.value));
     const unsubscribe = [
       session.window.subscribe(follow),
+      task.pending.subscribe(asked),
       task.state.subscribe((state) => {
-        if (state === "waiting") console.error("waiting for an approval");
+        if (state === "waiting" && pendingQuestion(task.pending.value) === null) console.error("waiting for an approval");
         if (!TURN_STATES.includes(state)) settle().catch((err: Error) => finished.reject(err));
       }),
     ];
+    asked();
     try {
-      await finished.promise;
+      return await finished.promise;
     } finally {
       for (const stop of unsubscribe) stop();
     }
+  });
+}
+
+/** Answers the question task `text` waits on: one answer per question, in order (`answersFor`); fails when none waits. */
+function taskAnswer(text: string, answers: readonly string[]): Promise<number> {
+  return withTask(text, async (client, _socket, id) => {
+    const task = await client.get(TaskObject, { id });
+    const question = pendingQuestion(task.pending.value);
+    if (question === null) throw new Error(`${id} has no question waiting`);
+    const mapped = answersFor(question.questions, answers);
+    if ("problem" in mapped) throw new Error(mapped.problem);
+    await task.answerQuestion({ requestId: question.requestId, answers: mapped });
     return 0;
   });
 }
@@ -2026,6 +2072,7 @@ function route(args: string[]): (() => Promise<number>) | null {
     const words = rest.filter((a) => a !== "--no-wait");
     if (words.length >= 2) return () => taskPrompt(words[0]!, words.slice(1).join(" "), words.length === rest.length);
   }
+  if (command === "task" && sub === "answer" && rest.length >= 2 && !rest[0]!.startsWith("--")) return () => taskAnswer(rest[0]!, rest.slice(1));
   if (command === "task" && sub === "retry" && rest.length === 1) return () => taskRetry(rest[0]!);
   if (command === "task" && sub === "move" && rest.length === 2 && rest[1] === "--cancel") return () => taskMoveCancel(rest[0]!);
   if (command === "task" && sub === "move" && rest.length === 2 && rest[1] === "--now") return () => taskMoveNow(rest[0]!);

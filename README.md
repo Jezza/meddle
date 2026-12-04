@@ -481,13 +481,29 @@ longer `running`, `waiting`, `moving` or `receiving`. It then exits 0 and prints
 turn's last `result` is a success, or exits 1 with how the turn ended (`the turn ended with <subtype>`, `the turn
 failed: …`, `the turn was interrupted`, a token's notice, or `the turn ended with no result`). On an idle task it
 prints the last turn and how it ended at once, and on a task with none, `<id> has run no turn`. While the task waits
-for an approval it says `waiting for an approval` on stderr: answer it in the dashboard. With `--json`, each event is
-a line of JSON on stdout instead (the SDK's message or meddle's event, with its `seq`), and no result text is printed
-apart from the `result` event's. So a script starts a task and waits for it with:
+on a tool's permission it says `waiting for an approval` on stderr: answer it in the dashboard. With `--json`, each
+event is a line of JSON on stdout instead (the SDK's message or meddle's event, with its `seq`), and no result text is
+printed apart from the `result` event's. So a script starts a task and waits for it with:
 
 ```sh
 id=$(meddle task new "Fix the flaky test" --project myproject | cut -d' ' -f2)
 meddle task watch "$id" --json > turn.jsonl
+```
+
+When the task asks a question (Claude's `AskUserQuestion`), `task watch` and `task prompt` (with or without
+`--no-wait`) stop and exit 3, printing each question with its numbered options and the command that answers them
+(with `--json`, one line instead: `{"type":"question","requestId":…,"questions":[…]}`); a task waiting on one already
+is not sent the prompt. `task answer <id> <answer>...` answers it, one answer per question in order: an option's
+number, comma-separated numbers on a question that takes several, or any other text. It returns once the task has the
+answer; `task watch` follows the rest of the turn:
+
+```sh
+$ meddle task watch 4f2a
+Which database should it use?
+  1. Postgres: the one already running
+  2. SQLite
+answer: meddle task answer 4f2a9c01d3e7 "<answer>"
+$ meddle task answer 4f2a 2 && meddle task watch 4f2a
 ```
 
 In the dashboard's composer, Enter sends and Shift+Enter makes a new line (on a touch screen Enter makes one, and the

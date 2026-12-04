@@ -360,7 +360,9 @@ const GROUPS: Group[] = [
         details:
           "Waits for the turn to end, so it suits scripts. A prompt sent while a turn is running goes into that turn. " +
           "--no-wait returns once the turn that takes the prompt has it (at once on an idle task; on a busy one, when " +
-          "Claude takes it, which may be the next turn): follow that turn with `task watch`.",
+          "Claude takes it, which may be the next turn): follow that turn with `task watch`. With or without it, " +
+          "exits 3 when the task waits on a question, printing it and the `task answer` command for it; a task " +
+          "waiting on one already is not sent the prompt.",
       },
       {
         name: "task watch",
@@ -370,8 +372,18 @@ const GROUPS: Group[] = [
           "Starts from the beginning of the running turn, so it suits following `task new <prompt>`, which returns once " +
           "the turn has started. Prints each event's type on stderr, and exits 0 with the turn's result text on stdout " +
           "when the turn succeeded, or 1 with how it ended. --json prints each event as a line of JSON on stdout (with " +
-          "its seq), the result among them. Says `waiting for an approval` on stderr when the task waits on you: answer " +
-          "it in the dashboard.",
+          "its seq), the result among them. Exits 3 when the task waits on a question, printing it and the `task answer` " +
+          "command for it (--json: one line, `{\"type\":\"question\",\"requestId\",\"questions\"}`). Says `waiting for an " +
+          "approval` on stderr when the task waits on a tool's permission: answer it in the dashboard.",
+      },
+      {
+        name: "task answer",
+        usage: ["task answer <id> <answer>..."],
+        summary: "Answer the question a task waits on.",
+        details:
+          "One answer per question, in the order `task watch` printed them. An answer is an option's number, on a " +
+          "question that takes several, numbers separated by commas, or any other text. Returns once the task has the " +
+          "answer: follow the rest of its turn with `task watch`.",
       },
       {
         name: "task retry",

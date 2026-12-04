@@ -5,6 +5,7 @@ import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { initColocated, jj } from "../src/jj";
 import { shortId } from "../src/pool/ids";
 import { tokenId } from "../src/token";
+import { questionText } from "../src/question";
 import { closedPort, errorResultFixture, meddle, replay, startServe } from "./helpers";
 import { POOL_ENV } from "./pool-helpers";
 
@@ -263,6 +264,56 @@ test("task prompt --no-wait returns once the turn that takes its text has it, wh
     const events = watched.stdout.trim().split("\n").map((line) => JSON.parse(line) as { type: string; subtype?: string; message?: { content?: unknown } });
     expect(events.find((e) => e.type === "user")?.message?.content).toBe("second");
     expect(events.at(-1)).toMatchObject({ type: "result", subtype: "success" });
+  } finally {
+    await node.stop();
+  }
+}, 60_000);
+
+test("task watch and task prompt stop at a question with exit 3; task answer answers it and the turn ends", async () => {
+  const { dir, env } = await home();
+  await writeFile(`${dir}/token`, "tok\n");
+  expect((await meddle(["token", "set", "--file", `${dir}/token`], env)).code).toBe(0);
+  const input = `${dir}/input.jsonl`;
+  const node = await startServe({ ...env, MEDDLE_PORT: "0", MEDDLE_FIXTURE: `${import.meta.dir}/fixtures/question.jsonl`, MEDDLE_FIXTURE_INPUT: input });
+  const client = { ...env, MEDDLE_PORT: String(node.port) };
+  const db = {
+    question: "Which database should it use?",
+    header: "DB",
+    options: [{ label: "Postgres", description: "the one already running" }, { label: "SQLite" }],
+    multiSelect: false,
+  };
+  try {
+    const projectId = (await meddle(["project", "add", `${dir}/repo`], client)).stdout.trim();
+    const taskId = taskIdOf(await meddle(["task", "new", "--title", "t", "--project", projectId], client));
+    const shown = questionText(taskId, [db]);
+
+    // The turn asks: prompt stops there with the question and how to answer it.
+    const prompted = await meddle(["task", "prompt", taskId, "Ask me"], client);
+    expect(prompted.stdout).toBe(shown);
+    expect(prompted.code).toBe(3);
+
+    // Still waiting: watch stops at once, as text or as one JSON line.
+    expect(await meddle(["task", "watch", taskId], client)).toMatchObject({ code: 3, stdout: shown });
+    const json = await meddle(["task", "watch", "--json", taskId], client);
+    expect(json.code).toBe(3);
+    expect(JSON.parse(json.stdout.trim().split("\n").at(-1)!)).toEqual({ type: "question", requestId: expect.any(String), questions: [db] });
+
+    // A prompt to a task waiting on a question is not sent: the question is printed instead.
+    expect(await meddle(["task", "prompt", taskId, "more"], client)).toEqual({ stdout: shown, stderr: "", code: 3 });
+
+    // A wrong count of answers is refused; none at all is a usage error.
+    expect((await meddle(["task", "answer", taskId], client)).code).toBe(2);
+    expect(await meddle(["task", "answer", taskId, "1", "2"], client)).toEqual({ stdout: "", stderr: "meddle: the task asks 1 question: give 1 answer\n", code: 1 });
+
+    // Answered: the turn goes on to its end.
+    expect(await meddle(["task", "answer", taskId, "2"], client)).toEqual({ stdout: "", stderr: "", code: 0 });
+    expect(await meddle(["task", "watch", taskId], client)).toMatchObject({ code: 0, stdout: "ok\n" });
+    expect(await meddle(["task", "answer", taskId, "2"], client)).toEqual({ stdout: "", stderr: `meddle: ${taskId} has no question waiting\n`, code: 1 });
+    // The refused prompt never reaches Claude, in this turn or a later one.
+    await Bun.sleep(2_000);
+    const sent = await Bun.file(input).text();
+    expect(sent).toContain("Ask me");
+    expect(sent).not.toContain("more");
   } finally {
     await node.stop();
   }

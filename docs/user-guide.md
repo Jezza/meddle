@@ -271,7 +271,8 @@ dashboard's sidebar (under a project, or under Tasks for none or several): the c
 and the first prompt. Without a prompt `task new` creates a task that waits idle;
 `meddle task prompt <id> "<text>"` sends one and waits for the turn to end, so it is the command for scripts;
 `meddle task watch <id> [--json]` waits for a turn already running (the one `task new "<prompt>"` or `task prompt
---no-wait` started) and prints its result. A message
+--no-wait` started) and prints its result. Both stop with exit 3 when the task asks a question, printing it and the
+`meddle task answer <id> <answer>...` command that answers it ([README](../README.md#projects-and-tasks)). A message
 to a busy task is queued, never refused: Claude takes it at its next step, or runs it next; in the composer,
 Ctrl+Enter sends it now instead, as in Claude Code ([README](../README.md#projects-and-tasks)).
 `meddle task list` lists the pool's tasks with their state and node, and how many each node has archived
