@@ -1,6 +1,7 @@
-// Shapes a session's events for the view that holds them: Detailed has no use for thinking signatures, and Compact
-// none for the input and output of the plain tools it folds into runs, which a run's rows ask for whole once opened.
-// Pure, so the shaping is tested without a node.
+// Shapes a session's events for the view that holds them: no view has a use for thinking signatures or for the ids,
+// token counts and lists (`UNREAD`) Claude Code puts beside a message, and Compact none for the input and output of the
+// plain tools it folds into runs, which a run's rows ask for whole once opened. Pure, so the shaping is tested without
+// a node.
 
 /** The views a session object shapes its events for; a session held with none gives them as logged. */
 export type SessionViewKind = "detailed" | "compact";
@@ -25,6 +26,24 @@ export const CUT_TOOLS: ReadonlySet<string> = new Set([
  */
 const KEPT_INPUTS: Readonly<Record<string, readonly string[]>> = { "*": ["description"], Bash: ["command"] };
 
+/**
+ * The fields no thread view reads, left out of an event shaped for a view, by kind of message: of an `assistant` or a
+ * `user` message, of an assistant's `message` (`assistantMessage`), of a `result`, and of a `system` `init`. A message
+ * of any other kind is given whole, as Raw shows one it does not know. `uuid` and `parent_tool_use_id` stay: the first
+ * is small and may yet tell events apart, the second nests an agent's messages under its call. The bar beneath a
+ * thread reads a turn's usage from the task (`contextUsage`), not from these events.
+ */
+export const UNREAD = {
+  assistant: ["session_id", "request_id", "timestamp", "wire_tool_inputs", "tool_result_meta"],
+  user: ["session_id", "request_id", "timestamp", "wire_tool_inputs", "tool_result_meta"],
+  assistantMessage: ["usage"],
+  result: ["session_id", "modelUsage", "usage", "model_usage_since_last_result", "subagent_stats"],
+  init: [
+    "session_id", "slash_commands", "skills", "plugins", "capabilities", "tools", "agents", "memory_paths",
+    "terminal_slash_commands", "mcp_servers",
+  ],
+} as const satisfies Readonly<Record<string, readonly string[]>>;
+
 /** An event as a session gives it: `cut` when Compact's shaping changed it. */
 export type ShapedEvent = { seq: number; message: unknown; at?: string; cut?: boolean };
 
@@ -44,16 +63,46 @@ export function withoutSignatures<E extends { message: unknown }>(event: E): E {
 }
 
 /**
- * What shapes one session object's events for `view`, fed in seq order: as they are for none, `withoutSignatures` for
- * Detailed, and for Compact also the cutting. It remembers each call to one of `CUT_TOOLS` by id, to cut that call's
- * result; a result whose call it never saw stays whole.
+ * `event` as Detailed gets it: no thinking signatures (`withoutSignatures`) and none of `UNREAD`'s fields. The same
+ * object when it has none of them; a message of any other kind is never touched.
+ */
+export function detailed<E extends { message: unknown }>(event: E): E {
+  const signed = withoutSignatures(event);
+  const m = signed.message as Message | null;
+  const fields = m === null || typeof m !== "object" ? undefined
+    : m.type === "assistant" ? UNREAD.assistant
+    : m.type === "user" ? UNREAD.user
+    : m.type === "result" ? UNREAD.result
+    : m.type === "system" && m.subtype === "init" ? UNREAD.init
+    : undefined;
+  if (fields === undefined) return signed;
+  let next = without(m!, fields);
+  if (m!.type === "assistant" && m!.message !== null && typeof m!.message === "object" && !Array.isArray(m!.message)) {
+    const inner = without(m!.message as Record<string, unknown>, UNREAD.assistantMessage);
+    if (inner !== m!.message) next = { ...next, message: inner };
+  }
+  return next === m ? signed : { ...signed, message: next };
+}
+
+/** `record` without `fields`; the same object when it has none of them. */
+function without<T extends Record<string, unknown>>(record: T, fields: readonly string[]): T {
+  if (!fields.some((f) => Object.hasOwn(record, f))) return record;
+  const next: Record<string, unknown> = {};
+  for (const [key, value] of Object.entries(record)) if (!fields.includes(key)) next[key] = value;
+  return next as T;
+}
+
+/**
+ * What shapes one session object's events for `view`, fed in seq order: as they are for none, `detailed` for Detailed,
+ * and for Compact also the cutting. It remembers each call to one of `CUT_TOOLS` by id, to cut that call's result; a
+ * result whose call it never saw stays whole.
  */
 export function shaper(view: SessionViewKind | undefined): (event: ShapedEvent) => ShapedEvent {
   if (view === undefined) return (event) => event;
-  if (view === "detailed") return withoutSignatures;
+  if (view === "detailed") return detailed;
   const calls = new Set<string>();
   return (event) => {
-    const lean = withoutSignatures(event);
+    const lean = detailed(event);
     const m = lean.message as Message | null;
     const message = m?.type === "assistant" ? cutCalls(m, calls) : m?.type === "user" ? cutResults(m, calls) : m;
     return message === m ? lean : { ...lean, message, cut: true };

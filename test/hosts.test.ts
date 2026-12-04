@@ -168,3 +168,32 @@ test("a dropped node's host is closed and forgotten: the next for opens another 
   expect(hosts.for(PEER)).not.toBe(a);
   expect(attempts).toHaveLength(2);
 });
+
+test("wake lets a node in backoff be asked for again at once", () => {
+  const { hosts, attempts, changes, last } = rig();
+  hosts.for(PEER);
+  last().events.closed();
+  expect(hosts.status(PEER)).toBe("backoff");
+  changes.length = 0;
+  hosts.wake();
+  expect(hosts.status(PEER)).toBe("idle");
+  expect(changes).toContain(PEER);
+  expect(hosts.for(PEER)).toBeDefined();
+  expect(attempts).toHaveLength(2);
+  expect(hosts.status(PEER)).toBe("connecting");
+});
+
+test("a close just after a wake leaves the node to be asked for at once, once", () => {
+  const { hosts, advance, last } = rig();
+  hosts.for(PEER);
+  last().events.opened();
+  advance(20_000);
+  hosts.wake();
+  advance(1000);
+  last().events.closed();
+  expect(hosts.status(PEER)).toBe("idle");
+  hosts.for(PEER);
+  advance(1000);
+  last().events.closed();
+  expect(hosts.status(PEER)).toBe("backoff");
+});

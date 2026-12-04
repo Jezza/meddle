@@ -32,9 +32,16 @@ guardDrops(document);
 const host = bareClientHost();
 // This node's own server changed its link protocol (it was upgraded): a reload picks up its new bundle.
 const upstream = selfUpstream(host, () => location.reload());
-// A phone drops a background page's socket: once the page shows again (or the network is back), don't wait out a backoff.
-document.addEventListener("visibilitychange", () => { if (document.visibilityState === "visible") upstream.wake(); });
-addEventListener("online", () => upstream.wake());
+/** The other nodes' hosts in use: the early ones until the shell has its own (which may be them). */
+let hostsInUse: Hosts | null = null;
+// A phone drops a background page's sockets: once the page shows again (or the network is back), no socket waits out a
+// backoff, this node's or another's.
+const wake = () => {
+  upstream.wake();
+  hostsInUse?.wake();
+};
+document.addEventListener("visibilitychange", () => { if (document.visibilityState === "visible") wake(); });
+addEventListener("online", wake);
 
 /**
  * The other nodes' hosts, opened as the page starts for the nodes the shell remembered (`NODES_KEY`), each holding its
@@ -90,6 +97,7 @@ function startEarly(): Early | null {
 }
 
 const early = startEarly();
+hostsInUse = early?.hosts ?? null;
 
 const NARROW = "(max-width: 760px)";
 const SIDEBAR_KEY = "meddle.sidebar.hidden";
@@ -126,6 +134,7 @@ function Shell({ host, pool, node, view, notice, connected }: {
   const nameOf = (nodeId: string) => nodes.find((n) => n.nodeId === nodeId)?.hostname ?? shortId(nodeId);
   // The hosts opened as the page started, when they were opened for this node; new ones otherwise.
   const hosts = useMemo(() => early !== null && early.hosts.selfId === selfId ? early.hosts : new Hosts(selfId, host), [selfId, host]);
+  useEffect(() => { hostsInUse = hosts; }, [hosts]);
   /** The other members online, as the sidebar's sources hold them (`usePoolIndex`). */
   const others = nodes.filter((n) => n.nodeId !== selfId && n.status === "member" && n.online).map((n) => n.nodeId);
   const othersKey = others.join(" ");

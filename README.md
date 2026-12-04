@@ -1426,8 +1426,9 @@ whose icon loader skips the proxy's login still gets them.
 The page, its script and its files carry an ETag and are sent as brotli or gzip to a browser that accepts it. The
 script is minified and served at an address named after its content (`/main.<hash>.js`), which the browser keeps, so a
 later open fetches a 304 for the page and nothing for the script. A proxy must pass `Accept-Encoding` and
-`If-None-Match` on (nginx does). The sockets are compressed too (`permessage-deflate`, a window kept per socket) for a
-browser that offers it, which a proxy must pass on as `Sec-WebSocket-Extensions` (nginx does).
+`If-None-Match` on (nginx does). The sockets are compressed too (`permessage-deflate`: what the node sends message by
+message, a big one as one text frame, even from another node; what the browser sends with a window kept per socket)
+for a browser that offers it, which a proxy must pass on as `Sec-WebSocket-Extensions` (nginx does).
 
 The dashboard of any node shows the whole pool. Its sidebar lists the pool's projects, each with the tasks that work
 in it alone and a New task row; then Tasks, the tasks with no project or several (each marked with how many); then

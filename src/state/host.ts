@@ -52,7 +52,7 @@ import { activeUsage as activeUsageNow, tokenUsages } from "../token-usage";
 import { gated } from "../update/gate";
 import { VERSION } from "../version";
 import { AGENT_EVENT_KINDS, EMPTY_AGENT_LOG, foldAgentLog, runningCount, servedAgents } from "./agents";
-import { shaper, withoutSignatures } from "./lean";
+import { detailed, shaper } from "./lean";
 import {
   AgentLogSchema,
   BranchSchema,
@@ -113,7 +113,10 @@ const PAUSED_BY_USER = "you paused it";
  * project's graph, branches and memory, a task's lines.
  */
 const SLOW_REFRESH_MS = 60_000;
+/** How many events a session held without a view keeps: the CLI's, which prints a task's last turn from it. */
 const WINDOW_SIZE = 200;
+/** How many events a session held for a thread's view keeps: what a thread opens with ("Load earlier" pages on). */
+const VIEW_WINDOW_SIZE = 50;
 /** How many calls a session's `calls` answers for, and how many events its `whole` gives, at a time. */
 const MAX_CALLS = 20;
 const MAX_WHOLE = 400;
@@ -1089,23 +1092,24 @@ export function createNodeHost(deps: NodeHostDeps): Host {
   });
 
   // A session's events are shaped for its view (`shaper`) once, where they enter: as its view cell takes them in, and
-  // in `loadEarlier`'s answer (`calls` and `whole` answer uncut in every view). Stream deltas pass as they are: only
-  // `live` reads them.
+  // in `loadEarlier`'s answer (`calls` and `whole` answer as `detailed` in every view, uncut). Stream deltas pass as
+  // they are: only `live` reads them. A session held for a view keeps a shorter window than the CLI's.
   host.serve(SessionObject, ({ taskId, view: kind }, _principal, self) => {
     const shape = shaper(kind);
+    const size = kind === undefined ? WINDOW_SIZE : VIEW_WINDOW_SIZE;
     const shaped = (events: readonly EventRecord[]) => events.map((e) => (isStreamEvent(e) ? e : shape(e)));
     const view = self.state("view", SessionViewSchema, {
       init: () => {
         runner.state(taskId); // an unknown task fails the activation
         // The window's events, then the stream deltas after the newest of them, which make up `live`.
-        const tail = listEventsTail(db, taskId, { limit: WINDOW_SIZE, excludeTypes: [...PROGRESS_KINDS] });
+        const tail = listEventsTail(db, taskId, { limit: size, excludeTypes: [...PROGRESS_KINDS] });
         const streaming = listEvents(db, taskId, { fromSeq: (tail.at(-1)?.seq ?? 0) + 1 });
-        return foldSession(EMPTY_SESSION, shaped([...tail, ...streaming]));
+        return foldSession(EMPTY_SESSION, shaped([...tail, ...streaming]), size);
       },
     });
     const catchUp = (ctx: Ctx) => {
       const fresh = listEvents(db, taskId, { fromSeq: view.value.lastSeq + 1 });
-      if (fresh.length > 0) view.replace(ctx, foldSession(view.value, shaped(fresh)));
+      if (fresh.length > 0) view.replace(ctx, foldSession(view.value, shaped(fresh), size));
     };
     self.on("events", events, (event, ctx) => { if (event.taskId === taskId) catchUp(ctx); });
     self.task(async (ctx) => catchUp(ctx));
@@ -1133,9 +1137,9 @@ export function createNodeHost(deps: NodeHostDeps): Host {
           for (const result of findResults(db, taskId, call.seq, uses.map((u) => u.id))) found.set(result.seq, result);
         }
         // Never cut: a fetched call stands apart from the window, where no opened run would ask for it whole.
-        return [...found.values()].sort((a, b) => a.seq - b.seq).map(withoutSignatures);
+        return [...found.values()].sort((a, b) => a.seq - b.seq).map(detailed);
       },
-      whole: async ({ seqs }) => listEventsAt(db, taskId, seqs.slice(0, MAX_WHOLE)).map(withoutSignatures),
+      whole: async ({ seqs }) => listEventsAt(db, taskId, seqs.slice(0, MAX_WHOLE)).map(detailed),
     };
   });
 
@@ -1394,11 +1398,11 @@ function isStreamEvent(e: { message: unknown }): boolean {
 }
 
 /**
- * Appends events to the window (the newest `WINDOW_SIZE`, progress frames left out). A `stream_event`'s text or
+ * Appends events to the window (the newest `size`, progress frames left out). A `stream_event`'s text or
  * thinking delta goes to `live` instead, and the start of a content block says which kind streams; the next other
  * event clears it.
  */
-function foldSession(view: SessionView, events: ReadonlyArray<SessionView["window"][number]>): SessionView {
+function foldSession(view: SessionView, events: ReadonlyArray<SessionView["window"][number]>, size: number): SessionView {
   let window = view.window;
   let live = view.live;
   const added: SessionView["window"] = [];
@@ -1420,7 +1424,7 @@ function foldSession(view: SessionView, events: ReadonlyArray<SessionView["windo
     if (delta?.type === "text_delta") live = { ...live, text: (live?.text ?? "") + (delta.text ?? ""), thinking: live?.thinking ?? "" };
     else if (delta?.type === "thinking_delta") live = { ...live, text: live?.text ?? "", thinking: (live?.thinking ?? "") + (delta.thinking ?? "") };
   }
-  if (added.length > 0) window = [...window, ...added].slice(-WINDOW_SIZE);
+  if (added.length > 0) window = [...window, ...added].slice(-size);
   return { lastSeq: events.at(-1)?.seq ?? view.lastSeq, window, live };
 }
 

@@ -59,6 +59,8 @@ const BACKOFF_FIRST_MS = 1000;
 const BACKOFF_MAX_MS = 30_000;
 /** A socket open at least this long counts as a success: the next failure backs off from the start again. */
 const STABLE_MS = 10_000;
+/** A close this long after a wake is part of it: the phone's page hears of its dead sockets once it is shown. */
+export const WAKE_GRACE_MS = 5000;
 
 /** How long to wait before the next socket after `failures` failed ones in a row. */
 const backoffMs = (failures: number) => Math.min(BACKOFF_FIRST_MS * 2 ** failures, BACKOFF_MAX_MS);
@@ -73,9 +75,10 @@ export type UpstreamDeps = {
 
 /**
  * This node's own link (`/ws`), opened again when its socket closes, after the same backoff as `Hosts`, or at once on
- * `wake` (the page shown again, the network back). The host's references keep their values meanwhile and re-hold over
- * the new link; calls wait for it. `open` holds from the start until a socket closes, and again once one opens;
- * `onChange` hears it change.
+ * `wake` (the page shown again, the network back). A socket that closes within `WAKE_GRACE_MS` of a wake died while the
+ * page was hidden and is opened again at once too, the first time only: a second close backs off as any other. The
+ * host's references keep their values meanwhile and re-hold over the new link; calls wait for it. `open` holds from the
+ * start until a socket closes, and again once one opens; `onChange` hears it change.
  */
 export class Upstream {
   readonly #deps: UpstreamDeps;
@@ -86,6 +89,8 @@ export class Upstream {
   #failures = 0;
   #waiting = false;
   #incompatible = false;
+  /** When the open socket's close would still count as part of a wake; null when it would not. */
+  #wokenAt: number | null = null;
 
   constructor(deps: UpstreamDeps) {
     this.#deps = deps;
@@ -96,9 +101,17 @@ export class Upstream {
     return this.#open;
   }
 
-  /** Opens a socket now if one is waiting out its backoff. */
+  /**
+   * Opens a socket now if one is waiting out its backoff; otherwise the open socket, if it closes within
+   * `WAKE_GRACE_MS`, is opened again at once.
+   */
   wake(): void {
-    if (this.#waiting) this.#connect();
+    if (this.#waiting) {
+      this.#wokenAt = null;
+      this.#connect();
+    } else {
+      this.#wokenAt = this.#deps.now();
+    }
   }
 
   onChange(cb: () => void): () => void {
@@ -119,8 +132,16 @@ export class Upstream {
       },
       closed: () => {
         if (!current()) return;
-        const stable = this.#openedAt !== null && this.#deps.now() - this.#openedAt >= STABLE_MS;
+        const now = this.#deps.now();
+        const stable = this.#openedAt !== null && now - this.#openedAt >= STABLE_MS;
         if (stable) this.#failures = 0;
+        const woken = this.#wokenAt !== null && now - this.#wokenAt <= WAKE_GRACE_MS;
+        this.#wokenAt = null;
+        if (woken) {
+          this.#set(false);
+          this.#connect();
+          return;
+        }
         this.#waiting = true;
         this.#deps.schedule(() => { if (attempt === this.#attempt && this.#waiting) this.#connect(); }, backoffMs(this.#failures++));
         this.#set(false);
@@ -161,14 +182,18 @@ type Entry =
  * One client host per node, created on first use over `/ws/node/<nodeId>` and dropped when its socket closes. A dropped
  * node waits out a backoff (1 s doubling to 30 s, from the start again after a socket stayed open 10 s) before `for`
  * opens another; a node whose link protocol differs is `incompatible` and never retried. `onChange` tells the views to
- * re-render whenever a node's status changes. Made as the page starts (from the node ids the shell remembered), they
- * are the shell's when this node is the one remembered, and closed otherwise.
+ * re-render whenever a node's status changes. `wake` (the page shown again, the network back) ends every backoff at
+ * once, and a node whose socket closes within `WAKE_GRACE_MS` of it is left to be asked for at once, the first time
+ * only. Made as the page starts (from the node ids the shell remembered), they are the shell's when this node is the
+ * one remembered, and closed otherwise.
  */
 export class Hosts {
   readonly #entries = new Map<string, Entry>();
   readonly #listeners = new Set<(nodeId: string) => void>();
   readonly #deps: HostsDeps;
   #closed = false;
+  /** The last wake, and the nodes whose close has already been taken as part of it. */
+  #woken: { at: number; spent: Set<string> } | null = null;
 
   constructor(readonly selfId: string, readonly selfHost: Host, deps: Partial<HostsDeps> = {}) {
     this.#deps = { ...browserDeps, ...deps };
@@ -210,6 +235,22 @@ export class Hosts {
     this.#notify(nodeId);
   }
 
+  /**
+   * Every node waiting out a backoff may be asked for again at once (the page shown again, the network back), keeping
+   * its count of failures; a node whose socket closes within `WAKE_GRACE_MS` may be too, once.
+   */
+  wake(): void {
+    if (this.#closed) return;
+    const spent = new Set<string>();
+    this.#woken = { at: this.#deps.now(), spent };
+    for (const [nodeId, entry] of [...this.#entries]) {
+      if (entry.status !== "backoff") continue;
+      // Its close was heard before the wake: this one is what it was for.
+      spent.add(nodeId);
+      this.#set(nodeId, { status: "idle", failures: entry.failures });
+    }
+  }
+
   /** `cb` runs whenever a node's status changes, so views re-render and ask `for` again. Returns the unsubscribe. */
   onChange(cb: (nodeId: string) => void): () => void {
     this.#listeners.add(cb);
@@ -227,7 +268,16 @@ export class Hosts {
       closed: () => {
         if (!current()) return;
         const was = entry as Extract<Entry, { host: Host }>;
-        const stable = was.openedAt !== null && this.#deps.now() - was.openedAt >= STABLE_MS;
+        const now = this.#deps.now();
+        const stable = was.openedAt !== null && now - was.openedAt >= STABLE_MS;
+        const woken = this.#woken;
+        if (woken !== null && now - woken.at <= WAKE_GRACE_MS && !woken.spent.has(nodeId)) {
+          // A socket that died while the page was hidden: no backoff, the first time.
+          woken.spent.add(nodeId);
+          was.host.close().catch(() => {});
+          this.#set(nodeId, { status: "idle", failures: stable ? 0 : was.failures });
+          return;
+        }
         this.#backoff(nodeId, was.host, stable ? 0 : was.failures);
       },
       mismatch: () => {

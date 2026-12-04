@@ -6,13 +6,13 @@
 // to a prompt (PUT /blobs, answered with the file's hash) and gives one back by hash (GET /blobs/<hash>).
 import { join } from "node:path";
 import type { ServerWebSocket } from "bun";
-import { acceptWebSockets, type Host } from "@earendil-works/chord";
+import { webSocketLink, type Host } from "@earendil-works/chord";
 import { cleanName, INLINE_IMAGE_TYPES, isBlobHash, MAX_BLOB_BYTES } from "../blobs/attachment";
 import type { BlobFetcher } from "../blobs/pool";
 import type { NodeConfig } from "../config";
 import type { PoolRuntime } from "../pool/runtime";
 import { DASHBOARD_PRINCIPAL, bridgeSocket } from "./tunnel";
-import { BunSocketShim, ShimServer } from "./ws-shim";
+import { BunSocketShim } from "./ws-shim";
 import { embedded } from "../embedded";
 import { ASSETS, inlineManifest } from "./assets";
 import { IMMUTABLE, REVALIDATE, StaticFile } from "./static";
@@ -36,7 +36,7 @@ const BLOB = /^\/blobs\/([^/]*)$/;
 type Proxy = { origin: string; host: string };
 
 /** `peerId` is set for a socket tunnelled to another node. */
-type SocketData = { request: Request; shim?: BunSocketShim; peerId?: string };
+type SocketData = { shim?: BunSocketShim; peerId?: string };
 
 export type Dashboard = { url: string; stop(): Promise<void> };
 
@@ -71,10 +71,8 @@ export async function startDashboard(
     const bytes = name === "manifest.webmanifest" ? encoder.encode(manifest) : await Bun.file(asset(name)).bytes();
     files.set(name, new StaticFile(bytes, type));
   }
-  const sockets = new ShimServer<Request>();
   let port = 0;
   const proxy = cfg.dashboardOrigin ? { origin: cfg.dashboardOrigin, host: new URL(cfg.dashboardOrigin).host } : null;
-  acceptWebSockets(sockets, host, { principal: (request) => (trusted(request, port, proxy) ? PRINCIPAL : undefined) });
 
   const server = Bun.serve<SocketData, never>({
     hostname: "127.0.0.1",
@@ -99,7 +97,8 @@ export async function startDashboard(
           if (!pool.net.isOnline(id)) return new Response("node offline", { status: 503 });
           peerId = id;
         }
-        if (server.upgrade(request, { data: { request, peerId } })) return undefined;
+        // `trusted` above is the only way in: a socket that opens is the dashboard's (`PRINCIPAL`).
+        if (server.upgrade(request, { data: { peerId } })) return undefined;
         return new Response("expected a WebSocket upgrade", { status: 400 });
       }
       return new Response("not found", { status: 404 });
@@ -107,16 +106,24 @@ export async function startDashboard(
     websocket: {
       // A frame chord sent and Bun dropped would desync the link silently; a closed socket ends it instead.
       closeOnBackpressureLimit: true,
-      // Every hold a browser sends repeats its object's contract, and every snapshot its object's shape: only a window
-      // kept across a socket's messages (a `dedicated` compressor each way; `true` would start each message afresh)
-      // saves those. Bun compresses only what `send` is told to (`BunSocketShim.send`). A client that offers no
-      // `permessage-deflate` gets plain frames.
-      perMessageDeflate: { compress: "dedicated", decompress: "dedicated" },
+      // What the node sends is compressed message by message (`shared`, which agrees to `server_no_context_takeover`):
+      // Bun's `dedicated` compressor keeps a window but is weak on ordinary JSON (216 KB of a thread's events become
+      // 145 KB, where `shared` makes 38 KB). What the browser sends is compressed by the browser's own compressor,
+      // which keeps its window across messages: that is what makes the contracts its holds repeat small, so
+      // `decompress` keeps one too. Bun compresses only what `send` is told to (`BunSocketShim.send`). A client that
+      // offers no `permessage-deflate` gets plain frames.
+      perMessageDeflate: { compress: "shared", decompress: "dedicated" },
       open(ws: ServerWebSocket<SocketData>) {
         const shim = new BunSocketShim(ws as ServerWebSocket<unknown>);
         ws.data.shim = shim;
-        if (ws.data.peerId !== undefined && pool !== undefined) void bridgeSocket(shim, pool.net, ws.data.peerId);
-        else sockets.emitConnection(shim, ws.data.request);
+        if (ws.data.peerId !== undefined && pool !== undefined) {
+          void bridgeSocket(shim, pool.net, ws.data.peerId);
+          return;
+        }
+        // A browser's link packs nothing (chord's `acceptWebSockets` would, at deflate's fastest level): a big payload
+        // goes out as one text frame, which the socket compresses far better. Packed frames are not accepted from it
+        // (a small message could inflate to anything).
+        host.accept(webSocketLink(shim, { compress: false, acceptPacked: false }), { principal: PRINCIPAL, kind: "client" });
       },
       message(ws: ServerWebSocket<SocketData>, data) {
         ws.data.shim?.dispatchMessage(data);

@@ -1,11 +1,13 @@
 // test/tunnel.test.ts — the dashboard tunnel: a browser on one node reaching another node's objects over iroh.
 import { test, expect } from "bun:test";
+import { deflateRawSync } from "node:zlib";
 import type { ServerWebSocket } from "bun";
 import { createHost, webSocketLink, type Host } from "@earendil-works/chord";
 import { startDashboard, type Dashboard } from "../src/dashboard/server";
 import { IrohSocketShim, acceptDashboardStreams, bridgeSocket } from "../src/dashboard/tunnel";
 import { BunSocketShim } from "../src/dashboard/ws-shim";
-import { NodeObject, PoolObject } from "../src/state/contracts";
+import { NodeObject, PoolObject, SessionObject } from "../src/state/contracts";
+import { appendEvent } from "../src/store/events";
 import { linkClient, linkNodes, startPoolNode, twoNodes } from "./pool-helpers";
 
 type Node = Awaited<ReturnType<typeof startPoolNode>>;
@@ -132,6 +134,33 @@ test("a browser reaches a remote node's objects through the tunnel", async () =>
   }));
 }, 15_000);
 
+test("a frame the other node packed reaches the browser as text", async () => {
+  await withNodes(2, async ([A, B]) => {
+    await join(A!, B!);
+    let dashboard: Dashboard | undefined;
+    let browser: Host | undefined;
+    try {
+      dashboard = await startDashboard({ ...A!.cfg, port: 0 }, A!.host, A!.pool);
+      const { client, socket } = browserClient(`${dashboard.url.replace("http", "ws")}ws/node/${B!.id}`);
+      browser = client;
+      const kinds = new Set<string>();
+      socket.addEventListener("message", (event) => kinds.add(typeof event.data));
+      const node = await client.get(NodeObject, {});
+      const { manifest } = await node.createTask({ title: "t", projects: [{ id: B!.project.id }] });
+      const text = "x".repeat(100_000);
+      appendEvent(B!.db, manifest.id, { type: "assistant", message: { id: "m", content: [{ type: "text", text }] } });
+      const session = await client.get(SessionObject, { taskId: manifest.id });
+      expect(JSON.stringify(session.window.value)).toContain(text);
+      expect(kinds).toEqual(new Set(["string"]));
+      session.release();
+      node.release();
+    } finally {
+      await browser?.close();
+      await dashboard?.stop();
+    }
+  });
+}, 15_000);
+
 test("unknown, removed and offline nodes fail fast; the tunnel path is gated like /ws", async () => {
   await withNodes(3, async ([A, B, C]) => {
     await join(A!, B!);
@@ -189,7 +218,22 @@ test("without a pool the tunnel path answers 404", async () => {
   }
 }, 15_000);
 
-test("the tunnel carries binary frames both ways", async () => {
+/**
+ * A message as chord packs it for a WebSocket: `[envelope length: u32 BE][envelope JSON, with z: field][deflated
+ * payload]`, and the text frame it stands for.
+ */
+function packed(envelope: object, field: string, payload: unknown): { bytes: Uint8Array; text: string } {
+  const json = JSON.stringify(payload);
+  const head = new TextEncoder().encode(JSON.stringify({ ...envelope, z: field }));
+  const body = deflateRawSync(json);
+  const bytes = new Uint8Array(4 + head.byteLength + body.byteLength);
+  new DataView(bytes.buffer).setUint32(0, head.byteLength);
+  bytes.set(head, 4);
+  bytes.set(body, 4 + head.byteLength);
+  return { bytes, text: JSON.stringify({ ...envelope, [field]: payload }) };
+}
+
+test("the tunnel carries binary frames up, and a packed one down as its text; one it cannot inflate ends it", async () => {
   const pair = await twoNodes();
   const { a, b } = pair;
   type Data = { shim?: BunSocketShim };
@@ -213,60 +257,72 @@ test("the tunnel carries binary frames both ways", async () => {
       },
     },
   });
-  let remote: IrohSocketShim | undefined;
-  let browser: WebSocket | undefined;
+  const remotes: IrohSocketShim[] = [];
+  const browsers: WebSocket[] = [];
+  /** A browser's socket through the tunnel, open, with what it got and how it closed. */
+  const openBrowser = async () => {
+    const browser = new WebSocket(`ws://127.0.0.1:${server.port}/`);
+    browsers.push(browser);
+    browser.binaryType = "arraybuffer";
+    const got: unknown[] = [];
+    browser.addEventListener("message", (event) => got.push(event.data));
+    const closed = Promise.withResolvers<{ code: number; reason: string }>();
+    browser.addEventListener("close", (event) => closed.resolve({ code: event.code, reason: event.reason }));
+    await new Promise((resolve, reject) => {
+      browser.addEventListener("open", resolve);
+      browser.addEventListener("error", reject);
+    });
+    return { browser, got, closed: closed.promise };
+  };
   try {
     await eventually(() => a.net.isOnline(b.id));
     const atRemote: unknown[] = [];
-    const remoteReady = Promise.withResolvers<IrohSocketShim>();
     const off = b.net.onStream((s) => {
       if (s.header.stream !== "dashboard") return false;
       const shim = new IrohSocketShim(s);
       shim.addEventListener("message", (event) => atRemote.push(event.data));
       shim.start();
-      remoteReady.resolve(shim);
+      remotes.push(shim);
       return true;
     });
     try {
-      browser = new WebSocket(`ws://127.0.0.1:${server.port}/`);
-      browser.binaryType = "arraybuffer";
-      const atBrowser: unknown[] = [];
-      browser.addEventListener("message", (event) => atBrowser.push(event.data));
-      await new Promise((resolve, reject) => {
-        browser!.addEventListener("open", resolve);
-        browser!.addEventListener("error", reject);
-      });
-
+      const { browser, got: atBrowser, closed } = await openBrowser();
       const mib = (seed: number) => Uint8Array.from({ length: 1024 * 1024 }, (_, i) => (i * 31 + seed) & 0xff);
       const up = mib(7);
       browser.send(up);
       browser.send("hello remote");
-      remote = await remoteReady.promise;
-      await eventually(() => atRemote.length === 2);
+      await eventually(() => remotes.length === 1 && atRemote.length === 2);
+      const remote = remotes[0]!;
       expect(atRemote[0]).toBeInstanceOf(Uint8Array);
       expect(Buffer.from(atRemote[0] as Uint8Array).equals(Buffer.from(up))).toBe(true);
       expect(atRemote[1]).toBe("hello remote");
 
-      const down = mib(13);
-      remote.send(down);
+      // A packed message reaches the browser as the text frame it stands for.
+      const down = packed({ t: "result", id: 7 }, "value", { text: "y".repeat(1024 * 1024) });
+      remote.send(down.bytes);
       remote.send("hello browser");
       await eventually(() => atBrowser.length === 2);
-      expect(atBrowser[0]).toBeInstanceOf(ArrayBuffer);
-      expect(Buffer.from(atBrowser[0] as ArrayBuffer).equals(Buffer.from(down))).toBe(true);
+      expect(atBrowser[0]).toBe(down.text);
       expect(atBrowser[1]).toBe("hello browser");
 
       // the remote end closes: the browser's socket is closed 1011 `tunnel closed`
-      const closed = Promise.withResolvers<{ code: number; reason: string }>();
-      browser.addEventListener("close", (event) => closed.resolve({ code: event.code, reason: event.reason }));
       remote.close();
       expect(remote.readyState).toBe(3);
-      expect(await closed.promise).toEqual({ code: 1011, reason: "tunnel closed" });
+      expect(await closed).toEqual({ code: 1011, reason: "tunnel closed" });
+
+      // A binary frame that is no packed message ends the tunnel as a failed read does.
+      const second = await openBrowser();
+      second.browser.send("hello again");
+      await eventually(() => remotes.length === 2 && atRemote.length === 3);
+      remotes[1]!.send(mib(13));
+      expect(await second.closed).toEqual({ code: 1011, reason: "tunnel closed" });
+      expect(second.got).toEqual([]);
     } finally {
       off();
     }
   } finally {
-    browser?.close();
-    remote?.close();
+    for (const browser of browsers) browser.close();
+    for (const remote of remotes) remote.close();
     await server.stop(true);
     await pair.close();
   }

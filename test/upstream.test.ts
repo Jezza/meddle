@@ -104,3 +104,30 @@ test("events from a replaced socket are ignored", () => {
   attempts[1]!.opened();
   expect(upstream.open).toBe(true);
 });
+
+test("a close just after a wake reconnects at once, once", () => {
+  const { upstream, attempts, advance, last, timers } = rig();
+  last().opened();
+  advance(20_000);
+  upstream.wake();
+  advance(1000);
+  last().closed();
+  expect(attempts).toHaveLength(2);
+  expect(timers).toHaveLength(0);
+  advance(1000);
+  last().closed();
+  expect(attempts).toHaveLength(2);
+  advance(1000);
+  expect(attempts).toHaveLength(3);
+});
+
+test("a close long after a wake backs off as before", () => {
+  const { upstream, attempts, advance, last } = rig();
+  last().opened();
+  upstream.wake();
+  advance(6000);
+  last().closed();
+  expect(attempts).toHaveLength(1);
+  advance(1000);
+  expect(attempts).toHaveLength(2);
+});

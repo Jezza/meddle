@@ -1,7 +1,7 @@
-// Bun's server-side WebSockets as chord expects them: chord's `acceptWebSockets` wants a server emitting
-// `connection` with sockets that have `addEventListener`, and Bun's `ServerWebSocket` is fed by handlers instead.
+// Bun's server-side WebSockets as chord expects them: chord's `webSocketLink` wants a socket with `addEventListener`,
+// and Bun's `ServerWebSocket` is fed by handlers instead.
 import type { ServerWebSocket } from "bun";
-import type { WebSocketLike, WebSocketServerLike } from "@earendil-works/chord";
+import type { WebSocketLike } from "@earendil-works/chord";
 
 type Listener = (event: { readonly data: unknown }) => void;
 type EventType = "open" | "message" | "close" | "error";
@@ -19,6 +19,8 @@ export class BunSocketShim implements WebSocketLike {
   /**
    * Sends a text message compressed, when the socket agreed to `permessage-deflate` (Bun compresses only what it is told
    * to), and a binary one as it is: that is a frame chord deflated already (`Packed`), which would not shrink again.
+   * The dashboard's own links pack nothing, and a tunnel sends the other node's packed frames as their text
+   * (`bridgeSocket`).
    */
   send(data: string | Uint8Array): void {
     this.socket.send(data, typeof data === "string");
@@ -44,18 +46,5 @@ export class BunSocketShim implements WebSocketLike {
 
   dispatchError(): void {
     for (const listener of this.#listeners.error) listener({ data: undefined });
-  }
-}
-
-/** The `connection`-emitting server `acceptWebSockets` takes; `Bun.serve`'s `open` handler emits. */
-export class ShimServer<Request> implements WebSocketServerLike<Request> {
-  #listeners = new Set<(socket: WebSocketLike, request: Request) => void>();
-
-  on(_event: "connection", listener: (socket: WebSocketLike, request: Request) => void): void {
-    this.#listeners.add(listener);
-  }
-
-  emitConnection(socket: BunSocketShim, request: Request): void {
-    for (const listener of this.#listeners) listener(socket, request);
   }
 }

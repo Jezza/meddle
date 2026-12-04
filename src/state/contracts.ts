@@ -708,8 +708,9 @@ export type Live = Type.Static<typeof LiveSchema>;
 /**
  * A task's session: its event log as a window of the newest events, what streams after them, and its earlier events
  * on request. `view` says what the events are shaped for (`shaper` in src/state/lean.ts): none gives them as logged
- * (the CLI's), `detailed` without thinking signatures, `compact` also with the input and output of the plain tools
- * cut, each event it cut marked `cut`. Each view is an object of its own, its window shaped once for all who hold it.
+ * (the CLI's), with a window of 200; `detailed` without thinking signatures and the fields no view reads (`UNREAD`),
+ * `compact` also with the input and output of the plain tools cut, each event it cut marked `cut`, either with a
+ * window of 50. Each view is an object of its own, its window shaped once for all who hold it.
  */
 export const SessionObject = remote("meddle.session", {
   version: 1,
@@ -721,7 +722,10 @@ export const SessionObject = remote("meddle.session", {
   variants: {
     default: {
       state: {
-        /** The newest 200 events, progress frames (`PROGRESS_KINDS`) left out, in the object's view. */
+        /**
+         * The newest events (200 held without a view, 50 with one), progress frames (`PROGRESS_KINDS`) left out, in
+         * the object's view.
+         */
         window: Type.Array(EventSchema),
         /** The seq of the window's oldest event; 0 when it is empty. */
         fromSeq: Type.Number(),

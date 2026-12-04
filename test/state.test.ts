@@ -454,6 +454,61 @@ test("calls gives a call as its tool_use blocks alone, with its result", async (
   }
 });
 
+test("a session held with a view keeps its newest 50 events; held plain, 200, with every field", async () => {
+  const { client, db, project, close } = await connect();
+  try {
+    const node = await client.get(NodeObject, {});
+    const { id } = (await node.createTask({ title: "t", projects: [{ id: project.id }] })).manifest;
+    for (let i = 0; i < 260; i++) {
+      appendEvent(db, id, { type: "assistant", session_id: "s", message: { id: `n${i}`, content: [{ type: "text", text: `${i}` }], usage: { input_tokens: i } } });
+    }
+    const fields = (e: { message: unknown }) => ({
+      session: Object.hasOwn(e.message as object, "session_id"),
+      usage: Object.hasOwn((e.message as { message: object }).message, "usage"),
+    });
+    for (const view of ["detailed", "compact"] as const) {
+      const session = await client.get(SessionObject, { taskId: id, view });
+      expect(session.window.value).toHaveLength(50);
+      expect(session.window.value.at(-1)!.seq).toBe(260);
+      expect(session.fromSeq.value).toBe(211);
+      for (const e of session.window.value) expect(fields(e)).toEqual({ session: false, usage: false });
+      // "Load earlier" pages on from the window, shaped as it is.
+      const earlier = await session.loadEarlier({ beforeSeq: session.fromSeq.value, limit: 200 });
+      expect(earlier).toHaveLength(200);
+      for (const e of earlier) expect(fields(e)).toEqual({ session: false, usage: false });
+      session.release();
+    }
+    const plain = await client.get(SessionObject, { taskId: id });
+    expect(plain.window.value).toHaveLength(200);
+    expect(plain.window.value.at(-1)!.seq).toBe(260);
+    for (const e of plain.window.value) expect(fields(e)).toEqual({ session: true, usage: true });
+    plain.release();
+    node.release();
+  } finally {
+    await close();
+  }
+});
+
+test("whole and calls leave the unread fields out", async () => {
+  const { client, db, project, close } = await connect();
+  try {
+    const node = await client.get(NodeObject, {});
+    const { id } = (await node.createTask({ title: "t", projects: [{ id: project.id }] })).manifest;
+    const callSeq = appendEvent(db, id, { ...callEvent("tB", "Bash", { command: "ls" }), session_id: "s" });
+    const resultSeq = appendEvent(db, id, { ...resultEvent("tB", "ok"), session_id: "s" });
+    for (const view of [undefined, "detailed", "compact"] as const) {
+      const session = await client.get(SessionObject, view === undefined ? { taskId: id } : { taskId: id, view });
+      const got = [...await session.whole({ seqs: [callSeq, resultSeq] }), ...await session.calls({ ids: ["tB"] })];
+      expect(got).toHaveLength(4);
+      for (const e of got) expect(Object.hasOwn(e.message as object, "session_id")).toBe(false);
+      session.release();
+    }
+    node.release();
+  } finally {
+    await close();
+  }
+});
+
 /** `hello.jsonl` with text streaming before its assistant message: a block's start, then `deltas` one by one. */
 async function streamingFixture(deltas: string[]): Promise<string> {
   const lines = (await readFile(`${import.meta.dir}/fixtures/hello.jsonl`, "utf8")).split("\n").filter(Boolean).flatMap((l) => {

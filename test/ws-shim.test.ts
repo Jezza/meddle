@@ -5,7 +5,8 @@ import type { ServerWebSocket } from "bun";
 import { createHost, webSocketLink, type Host } from "@earendil-works/chord";
 import { startDashboard } from "../src/dashboard/server";
 import { BunSocketShim } from "../src/dashboard/ws-shim";
-import { NodeObject } from "../src/state/host";
+import { NodeObject, SessionObject } from "../src/state/host";
+import { appendEvent } from "../src/store/events";
 import { VERSION } from "../src/version";
 import { startPoolNode } from "./pool-helpers";
 
@@ -110,7 +111,7 @@ function payload(frames: Buffer): Buffer {
   return frames.subarray(2, 2 + length);
 }
 
-test("a socket agrees to compression with a window kept across messages", async () => {
+test("a socket agrees to compression: each message on its own from the node, a window kept from the browser", async () => {
   const dashboard = await startDashboard({ port: 0 }, createHost({ name: "node", self: "node" }));
   try {
     const port = Number(new URL(dashboard.url).port);
@@ -118,11 +119,38 @@ test("a socket agrees to compression with a window kept across messages", async 
     expect(head).toStartWith("HTTP/1.1 101");
     const extensions = extensionsLine(head);
     expect(extensions).toContain("permessage-deflate");
-    expect(extensions).not.toContain("no_context_takeover");
+    expect(extensions).toContain("server_no_context_takeover");
+    expect(extensions).not.toContain("client_no_context_takeover");
     expect(frames.length).toBeGreaterThan(0);
     expect(frames[0]! & 0x40).toBe(0x40);
   } finally {
     await dashboard.stop();
+  }
+});
+
+test("a payload over chord's packing threshold reaches the browser as text", async () => {
+  const node = await startPoolNode();
+  let dashboard: Awaited<ReturnType<typeof startDashboard>> | undefined;
+  let client: Host | undefined;
+  try {
+    dashboard = await startDashboard({ ...node.cfg, port: 0 }, node.host);
+    const socket = new WebSocket(`${dashboard.url.replace("http", "ws")}ws`);
+    const kinds = new Set<string>();
+    socket.addEventListener("message", (event) => kinds.add(typeof event.data));
+    client = createHost({ name: "client", self: "client", kind: "client", upstream: { link: webSocketLink(socket), principal: "node" } });
+    const nodeObject = await client.get(NodeObject, {});
+    const { id } = (await nodeObject.createTask({ title: "t", projects: [{ id: node.project.id }] })).manifest;
+    const text = "x".repeat(100_000);
+    appendEvent(node.db, id, { type: "assistant", message: { id: "m", content: [{ type: "text", text }] } });
+    const session = await client.get(SessionObject, { taskId: id });
+    expect(JSON.stringify(session.window.value)).toContain(text);
+    expect(kinds).toEqual(new Set(["string"]));
+    session.release();
+    nodeObject.release();
+  } finally {
+    await client?.close();
+    await dashboard?.stop();
+    await node.close();
   }
 });
 

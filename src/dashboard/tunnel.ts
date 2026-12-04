@@ -1,6 +1,6 @@
 // The dashboard tunnel: a browser's socket on one node piped over an iroh `dashboard` stream to another node, which
 // accepts it as one more dashboard link. Tunnel frames are `frames.ts` frames: kind 0 a text message, kind 1 binary.
-import { webSocketLink, type Host, type WebSocketLike } from "@earendil-works/chord";
+import { inflateMessage, webSocketLink, type Host, type WebSocketLike } from "@earendil-works/chord";
 import { writeFrame } from "../pool/frames";
 import type { PeerStream, PoolNet } from "../pool/net";
 import type { BunSocketShim } from "./ws-shim";
@@ -117,14 +117,20 @@ export function acceptDashboardStreams(net: PoolNet, host: Host, isMember: (id: 
       return true;
     }
     const shim = new IrohSocketShim(s);
-    // As `acceptWebSockets` does for a browser: large payloads go out deflated, and packed frames are not accepted.
+    // Large payloads go out deflated for the hop over iroh (the node the browser is on inflates them, `bridgeSocket`),
+    // and packed frames are not accepted.
     host.accept(webSocketLink(shim, { compress: true, acceptPacked: false }), { principal: DASHBOARD_PRINCIPAL, kind: "client" });
     shim.start();
     return true;
   });
 }
 
-/** Pipes a browser's socket to a `dashboard` stream on `peerId` until either side closes. Never rejects. */
+/**
+ * Pipes a browser's socket to a `dashboard` stream on `peerId` until either side closes. Never rejects. A binary frame
+ * from the peer is a message chord packed (deflated at its fastest level) for the hop: the browser gets its text,
+ * which its socket compresses far better (`perMessageDeflate` in server.ts). One that cannot be inflated ends the
+ * tunnel, as a failed read does.
+ */
 export async function bridgeSocket(socket: BunSocketShim, net: PoolNet, peerId: string): Promise<void> {
   let done = false;
   const ended = Promise.withResolvers<void>();
@@ -165,7 +171,13 @@ export async function bridgeSocket(socket: BunSocketShim, net: PoolNet, peerId: 
         if (frame === null || done) return;
         const data = messageOf(frame);
         if (data === null) return;
-        socket.send(data);
+        let text: string;
+        try {
+          text = typeof data === "string" ? data : inflateMessage(data);
+        } catch {
+          return;
+        }
+        socket.send(text);
       }
     };
     await Promise.race([pump(), stream.closed.then(() => {}, () => {}), ended.promise]);

@@ -1,8 +1,8 @@
-// test/lean.test.ts — a session's events shaped for a view: signatures out, and Compact's cutting.
+// test/lean.test.ts — a session's events shaped for a view: signatures and unread fields out, and Compact's cutting.
 import { test, expect } from "bun:test";
 import { readdir } from "node:fs/promises";
-import { CUT_CHARS, CUT_TOOLS, shaper, type ShapedEvent } from "../src/state/lean";
-import { buildThread, compactSteps, type ShownItem } from "../src/dashboard/ui/thread-model";
+import { CUT_CHARS, CUT_TOOLS, detailed, shaper, type ShapedEvent, UNREAD } from "../src/state/lean";
+import { buildThread, compactSteps, cwdOf, foldSteps, type ShownItem } from "../src/dashboard/ui/thread-model";
 
 const call = (seq: number, id: string, name: string, input: object, parent: string | null = null): ShapedEvent =>
   ({ seq, message: { type: "assistant", message: { id: `m${seq}`, content: [{ type: "tool_use", id, name, input }] }, parent_tool_use_id: parent } });
@@ -30,6 +30,66 @@ test("a thinking block loses its signature, and nothing else", () => {
   expect(shaper("detailed")(plain)).toBe(plain);
   const asLogged = shaper(undefined);
   for (const e of [signed, plain, call(3, "t", "Bash", { command: "x".repeat(1000) })]) expect(asLogged(e)).toBe(e);
+});
+
+test("an event for a view has none of the fields no view reads", () => {
+  const assistant: ShapedEvent = {
+    seq: 1,
+    message: {
+      type: "assistant", session_id: "s", request_id: "r", timestamp: "t", wire_tool_inputs: [{ x: 1 }], uuid: "u",
+      parent_tool_use_id: null, message: { id: "m", content: [{ type: "text", text: "hi" }], usage: { input_tokens: 1 } },
+    },
+  };
+  const lean = detailed(assistant).message as Record<string, unknown>;
+  expect(Object.keys(lean).sort()).toEqual(["message", "parent_tool_use_id", "type", "uuid"]);
+  expect(lean.message).toEqual({ id: "m", content: [{ type: "text", text: "hi" }] });
+  expect((lean.message as { content: unknown }).content).toBe(inner(assistant).message.content);
+  // The logged event is untouched.
+  expect(Object.hasOwn(assistant.message as object, "session_id")).toBe(true);
+  expect(Object.hasOwn(inner(assistant).message, "usage")).toBe(true);
+
+  const result: ShapedEvent = {
+    seq: 2,
+    message: {
+      type: "result", subtype: "success", session_id: "s", modelUsage: {}, usage: {}, model_usage_since_last_result: {},
+      subagent_stats: {}, num_turns: 3, duration_ms: 1000, total_cost_usd: 0.5, result: "done",
+    },
+  };
+  expect(detailed(result).message).toEqual({ type: "result", subtype: "success", num_turns: 3, duration_ms: 1000, total_cost_usd: 0.5, result: "done" });
+
+  const init: ShapedEvent = {
+    seq: 3,
+    message: {
+      type: "system", subtype: "init", session_id: "s", slash_commands: [], skills: [], plugins: [], capabilities: {}, tools: [],
+      agents: [], memory_paths: [], terminal_slash_commands: [], mcp_servers: [], cwd: "/w", model: "m",
+    },
+  };
+  expect(detailed(init).message).toEqual({ type: "system", subtype: "init", cwd: "/w", model: "m" });
+
+  const user: ShapedEvent = { seq: 4, message: { type: "user", session_id: "s", tool_result_meta: {}, message: { role: "user", content: "hi" }, uuid: "u" } };
+  expect(detailed(user).message).toEqual({ type: "user", message: { role: "user", content: "hi" }, uuid: "u" });
+
+  for (const plain of [say(5, "hello"), answer(6, "t", "ok"), sys(7, "init", { cwd: "/w" }), { seq: 8, message: { type: "result", subtype: "success" } }]) {
+    expect(detailed(plain)).toBe(plain);
+  }
+  // Compact leaves them out too, and does not mark an event for it.
+  const compact = shaper("compact")(assistant);
+  expect(compact.message).toEqual(detailed(assistant).message);
+  expect(compact.cut).toBeUndefined();
+  expect(shaper("detailed")(assistant).message).toEqual(detailed(assistant).message);
+});
+
+test("a message of another kind is given whole", () => {
+  const others: ShapedEvent[] = [
+    { seq: 1, message: { type: "system", subtype: "status", session_id: "s" } },
+    { seq: 2, message: { type: "rate_limit_event", session_id: "s" } },
+    { seq: 3, message: { type: "novel", session_id: "s", usage: {} } },
+  ];
+  const compact = shaper("compact");
+  for (const e of others) {
+    expect(detailed(e)).toBe(e);
+    expect(compact(e)).toBe(e);
+  }
 });
 
 test("Compact cuts a plain tool's input and output and marks the event", () => {
@@ -164,12 +224,60 @@ async function fixtureLog(file: string): Promise<ShapedEvent[]> {
     .map((message, i) => ({ seq: i + 1, message }));
 }
 
-test("Compact's thread is the same from cut events as from whole ones", async () => {
+/**
+ * `events` with every field of `UNREAD` on each message of its kind (and a `session_id` on every message, as Claude
+ * Code sends it), a value of its own where the log has none, then a message of a kind the thread does not know and a
+ * `system` one of a subtype it does not know. A log's own values stand, so a field a view reads is read as recorded.
+ */
+function withUnread(events: ShapedEvent[]): ShapedEvent[] {
+  const fill = (fields: readonly string[]) => Object.fromEntries(fields.map((f) => [f, `${f} ${"x".repeat(50)}`]));
+  const next = events.map((e) => {
+    const m = e.message as Record<string, unknown>;
+    const fields = m.type === "assistant" ? UNREAD.assistant : m.type === "user" ? UNREAD.user : m.type === "result" ? UNREAD.result
+      : m.type === "system" && m.subtype === "init" ? UNREAD.init : [];
+    const message: Record<string, unknown> = { session_id: "s", ...fill(fields), ...m };
+    if (m.type === "assistant" && m.message !== null && typeof m.message === "object") {
+      message.message = { ...fill(UNREAD.assistantMessage), ...(m.message as object) };
+    }
+    return { ...e, message };
+  });
+  const seq = (next.at(-1)?.seq ?? 0) + 1;
+  next.push({ seq, message: { type: "novel", session_id: "s", usage: { input_tokens: 1 }, timestamp: "t" } });
+  next.push({ seq: seq + 1, message: { type: "system", subtype: "novel", session_id: "s", tools: ["Bash"], skills: [] } });
+  return next;
+}
+
+/** The written log and every recorded one, as `withUnread` makes them. */
+async function guardLogs(): Promise<Array<[string, ShapedEvent[]]>> {
   const dir = `${import.meta.dir}/fixtures`;
-  const logs: Array<[string, ShapedEvent[]]> = [["written", writtenLog()]];
-  for (const name of (await readdir(dir)).filter((n) => n.endsWith(".jsonl")).sort()) logs.push([name, await fixtureLog(`${dir}/${name}`)]);
+  const logs: Array<[string, ShapedEvent[]]> = [["written", withUnread(writtenLog())]];
+  for (const name of (await readdir(dir)).filter((n) => n.endsWith(".jsonl")).sort()) logs.push([name, withUnread(await fixtureLog(`${dir}/${name}`))]);
   expect(logs.length).toBeGreaterThan(1);
-  for (const [name, events] of logs) {
+  return logs;
+}
+
+test("Detailed's thread is the same from shaped events as from logged ones", async () => {
+  for (const [name, events] of await guardLogs()) {
+    const shaped = events.map(shaper("detailed"));
+    expect(shaped.some((e, i) => e !== events[i])).toBe(true);
+    expect({ name, thread: foldSteps(buildThread(shaped)) }).toEqual({ name, thread: foldSteps(buildThread(events)) });
+    // The thread's paths are shown relative to the session's directory, which its `init` says.
+    expect({ name, cwd: cwdOf(shaped) }).toEqual({ name, cwd: cwdOf(events) });
+  }
+});
+
+test("Raw's thread is the same from shaped events as from logged ones", async () => {
+  for (const [name, events] of await guardLogs()) {
+    const shaped = events.map(shaper("detailed"));
+    const thread = foldSteps(buildThread(events), true);
+    expect({ name, thread: foldSteps(buildThread(shaped), true) }).toEqual({ name, thread });
+    // The messages it does not know are there, whole.
+    expect(thread.some((i) => i.kind === "unknown" && (i.raw as { type?: unknown }).type === "novel")).toBe(true);
+  }
+});
+
+test("Compact's thread is the same from cut events as from whole ones", async () => {
+  for (const [name, events] of await guardLogs()) {
     const shape = shaper("compact");
     const cutEvents = events.map(shape);
     const compact = (es: ShapedEvent[]) => strip(compactSteps(buildThread(es)));
