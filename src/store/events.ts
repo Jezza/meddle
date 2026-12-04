@@ -99,6 +99,60 @@ export function listEventsTail(
   return rows.reverse().map((row) => ({ seq: row.seq, message: JSON.parse(row.json), at: row.at }));
 }
 
+/** The task's events at `seqs`, oldest first; a seq it has no event at gives nothing. */
+export function listEventsAt(db: Database, taskId: string, seqs: readonly number[]): EventRecord[] {
+  if (seqs.length === 0) return [];
+  const rows = db
+    .query<{ seq: number; at: string; json: string }, Array<string | number>>(
+      `SELECT seq, at, json FROM events WHERE task_id = ? AND seq IN (${seqs.map(() => "?").join(", ")}) ORDER BY seq`,
+    )
+    .all(taskId, ...seqs);
+  return rows.map((row) => ({ seq: row.seq, message: JSON.parse(row.json), at: row.at }));
+}
+
+/**
+ * The task's `assistant` event holding the `tool_use` block with this id, or null. The rows whose text holds the id
+ * are read, and the first whose blocks hold the call is it: an id mentioned in a string is not a call.
+ */
+export function findCall(db: Database, taskId: string, toolUseId: string): EventRecord | null {
+  const rows = db
+    .query<{ seq: number; at: string; json: string }, [string, string]>(
+      "SELECT seq, at, json FROM events WHERE task_id = ? AND type = 'assistant' AND instr(json, ?) > 0 ORDER BY seq",
+    )
+    .all(taskId, JSON.stringify(toolUseId));
+  for (const row of rows) {
+    const message = JSON.parse(row.json) as unknown;
+    if (blocksOf(message).some((b) => b.type === "tool_use" && b.id === toolUseId)) return { seq: row.seq, message, at: row.at };
+  }
+  return null;
+}
+
+/**
+ * The task's `user` events after `afterSeq` holding the `tool_result` of any of `toolUseIds`, oldest first. As
+ * `findCall`, rows whose text holds an id are read, and only those whose blocks hold one of the results are kept.
+ */
+export function findResults(db: Database, taskId: string, afterSeq: number, toolUseIds: readonly string[]): EventRecord[] {
+  if (toolUseIds.length === 0) return [];
+  const ids = new Set(toolUseIds);
+  const rows = db
+    .query<{ seq: number; at: string; json: string }, Array<string | number>>(
+      `SELECT seq, at, json FROM events WHERE task_id = ? AND type = 'user' AND seq > ?
+         AND (${toolUseIds.map(() => "instr(json, ?) > 0").join(" OR ")}) ORDER BY seq`,
+    )
+    .all(taskId, afterSeq, ...toolUseIds.map((id) => JSON.stringify(id)));
+  return rows.flatMap((row) => {
+    const message = JSON.parse(row.json) as unknown;
+    const holds = blocksOf(message).some((b) => b.type === "tool_result" && typeof b.tool_use_id === "string" && ids.has(b.tool_use_id));
+    return holds ? [{ seq: row.seq, message, at: row.at }] : [];
+  });
+}
+
+/** A logged message's content blocks (`message.content`); none when it has no array there. */
+function blocksOf(message: unknown): Array<{ type?: unknown; id?: unknown; tool_use_id?: unknown }> {
+  const content = (message as { message?: { content?: unknown } } | null)?.message?.content;
+  return Array.isArray(content) ? content.filter((b) => b !== null && typeof b === "object") : [];
+}
+
 /**
  * The task's events of any of `kinds`, oldest first; a kind is `type:subtype`. One read that parses only the matching
  * rows, but it does not narrow by the `events_type` index: SQLite scans the task's rows and filters them, about 5 to

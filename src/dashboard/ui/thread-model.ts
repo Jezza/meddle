@@ -18,6 +18,8 @@ export type ThreadItem =
     name: string;
     input: unknown;
     toolUseId: string;
+    /** The seqs of the events its call and its result came in. */
+    seqs: number[];
     /** `patch`: the hunks a call that changed a file reported (`EDITS`); `original`: the file's lines before it. */
     result?: { text: string; isError: boolean; patch?: Hunk[]; original?: string[] };
     children: ThreadItem[];
@@ -75,7 +77,7 @@ export function buildThread(events: Array<{ seq: number; message: unknown; at?: 
   const listFor = (parent: unknown): ThreadItem[] =>
     (typeof parent === "string" ? tools.get(parent)?.children : undefined) ?? top;
 
-  for (const { message, at } of events) {
+  for (const { seq, message, at } of events) {
     const m = (message ?? {}) as Message;
     if (isProgress(m)) continue;
     switch (m.type) {
@@ -89,13 +91,13 @@ export function buildThread(events: Array<{ seq: number; message: unknown; at?: 
         break;
       }
       case "assistant":
-        addAssistant(m, listFor(m.parent_tool_use_id));
+        addAssistant(m, listFor(m.parent_tool_use_id), seq);
         break;
       case "user":
         // Claude Code's echo of what it took: the log has each already (your message as meddle sent it, another task's
         // as its `peer_message`, a task's notice as its `task_notification`).
         if (m.isReplay === true) break;
-        addUser(m, listFor(m.parent_tool_use_id));
+        addUser(m, listFor(m.parent_tool_use_id), seq);
         break;
       case "system":
         addSystem(m);
@@ -112,7 +114,7 @@ export function buildThread(events: Array<{ seq: number; message: unknown; at?: 
   }
   return top;
 
-  function addAssistant(m: Message, list: ThreadItem[]) {
+  function addAssistant(m: Message, list: ThreadItem[], seq: number) {
     // A skill's text comes before Claude goes on: a call still without one (a skill run in a subagent) gets none.
     unsent.delete(list);
     const inner = (m.message ?? {}) as { id?: unknown; content?: unknown };
@@ -141,7 +143,7 @@ export function buildThread(events: Array<{ seq: number; message: unknown; at?: 
           handbacks.add(toolUseId);
           parent!.reports = [...(parent!.reports ?? []), report];
         } else {
-          const tool: ToolItem = { kind: "tool", name: str(block.name), input: block.input, toolUseId, children: [] };
+          const tool: ToolItem = { kind: "tool", name: str(block.name), input: block.input, toolUseId, seqs: [seq], children: [] };
           const to = block.name === "SendMessage" ? taskTarget((block.input as { to?: unknown } | undefined)?.to) : null;
           if (to !== null) tool.messageTo = to;
           tools.set(toolUseId, tool);
@@ -154,7 +156,7 @@ export function buildThread(events: Array<{ seq: number; message: unknown; at?: 
     }
   }
 
-  function addUser(m: Message, list: ThreadItem[]) {
+  function addUser(m: Message, list: ThreadItem[], seq: number) {
     const content = (m.message as { content?: unknown } | undefined)?.content;
     const attachments = attachmentsOf(m.attachments);
     const texts: string[] = typeof content === "string" ? [content] : [];
@@ -165,6 +167,7 @@ export function buildThread(events: Array<{ seq: number; message: unknown; at?: 
         if (tool !== undefined) {
           const result = (m.tool_use_result ?? {}) as { agentId?: unknown; structuredPatch?: unknown; originalFile?: unknown };
           tool.result = { text: contentText(block.content), isError: block.is_error === true };
+          if (!tool.seqs.includes(seq)) tool.seqs.push(seq);
           if (tool.messageTo !== undefined) tool.failed = tool.result.isError || !sentOk(tool.result.text);
           const patch = hunks(result.structuredPatch);
           if (patch.length > 0) tool.result.patch = patch;
@@ -487,6 +490,40 @@ export function foldSteps(items: readonly ThreadItem[], raw = false): ShownItem[
  * events it does not know). */
 export type View = "compact" | "detailed" | "raw";
 
+/**
+ * The session a thread shown in `view` holds: Compact's own, whose plain calls come cut until a run is opened
+ * (`cutSeqs`), and Detailed's for Detailed and Raw, which show every call whole.
+ */
+export function sessionView(view: View): "compact" | "detailed" {
+  return view === "compact" ? "compact" : "detailed";
+}
+
+/** The seqs in `cut` among the events `steps` came from, their children's too, each once, ascending. */
+export function cutSeqs(steps: readonly ThreadItem[], cut: ReadonlySet<number>): number[] {
+  const found = new Set<number>();
+  const walk = (items: readonly ThreadItem[]) => {
+    for (const item of items) {
+      if (item.kind !== "tool") continue;
+      for (const seq of item.seqs) if (cut.has(seq)) found.add(seq);
+      walk(item.children);
+    }
+  };
+  walk(steps);
+  return [...found].sort((a, b) => a - b);
+}
+
+/**
+ * The thread's events in seq order: `loaded` (the window and its pages), each replaced by its whole form where `whole`
+ * has one, and `strays` (calls fetched apart) wherever `loaded` has no event at that seq. A stray stays as it came: it
+ * is a call alone, never cut, and its event's whole form would bring the text beside the call into the thread.
+ */
+export function threadEvents<E extends { seq: number }>(loaded: Iterable<E>, whole: ReadonlyMap<number, E>, strays: ReadonlyMap<number, E>): E[] {
+  const bySeq = new Map<number, E>();
+  for (const e of loaded) bySeq.set(e.seq, whole.get(e.seq) ?? e);
+  for (const [seq, e] of strays) if (!bySeq.has(seq)) bySeq.set(seq, e);
+  return [...bySeq.values()].sort((a, b) => a.seq - b.seq);
+}
+
 /** The view a browser stored; Compact for none, or for anything that is not a view. */
 export function viewOf(stored: string | null): View {
   return stored === "detailed" || stored === "raw" ? stored : "compact";
@@ -629,6 +666,14 @@ export function missingCalls(events: ReadonlyArray<{ message: unknown }>): strin
     if (typeof call === "string" && call !== "" && !held.has(call)) missing.add(call);
   }
   return [...missing];
+}
+
+/**
+ * The calls to ask the session for: those `events` refer to and none holds (`missingCalls`), less the ones `asked`
+ * already, so that a call no event holds is asked for once.
+ */
+export function callsToAsk(events: ReadonlyArray<{ message: unknown }>, asked: ReadonlySet<string>): string[] {
+  return missingCalls(events).filter((id) => !asked.has(id));
 }
 
 /** The calls a message holds: an assistant message's `tool_use` blocks, an agent's own among them. */

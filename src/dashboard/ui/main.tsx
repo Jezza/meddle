@@ -1,10 +1,11 @@
 // The dashboard in the browser: a client host linked to this node over /ws, one more per other node of the pool
-// (over /ws/node/<nodeId>), the sidebar over every node's tasks, and the view the location hash names beside it.
+// (over /ws/node/<nodeId>, opened as the page starts for the nodes it remembers), the sidebar over every node's tasks,
+// and the view the location hash names beside it.
 import type { Host, Ref } from "@earendil-works/chord";
 import { type ComponentChildren, render } from "preact";
 import { useEffect, useMemo, useState } from "preact/hooks";
 import { NodeObject, PoolObject, ProjectObject, type Notification } from "../../state/contracts";
-import { bareClientHost, Hosts, selfUpstream, store, stored, useAction, useObject, useValue } from "./hooks";
+import { bareClientHost, Hosts, NODES_KEY, rememberedNodes, selfUpstream, store, stored, useAction, useObject, useValue } from "./hooks";
 import { BuildAlerts, Nav, PaneHead, type PoolRef, RemovedProjects } from "./common";
 import { NewTask } from "./NewTask";
 import { NodePage } from "./NodePage";
@@ -34,6 +35,61 @@ const upstream = selfUpstream(host, () => location.reload());
 // A phone drops a background page's socket: once the page shows again (or the network is back), don't wait out a backoff.
 document.addEventListener("visibilitychange", () => { if (document.visibilityState === "visible") upstream.wake(); });
 addEventListener("online", () => upstream.wake());
+
+/**
+ * The other nodes' hosts, opened as the page starts for the nodes the shell remembered (`NODES_KEY`), each holding its
+ * node's `NodeObject` until the shell's own sources hold it: so the nodes answer by the time the pool has, rather than
+ * being asked only then. The shell adopts them when the pool's own id is the remembered one, and closes them otherwise.
+ */
+type Early = {
+  hosts: Hosts;
+  /** The nodes whose early hold has not been let go of yet. */
+  held(): string[];
+  /** Lets go of the early hold on `nodeId`, or on every node. */
+  release(nodeId?: string): void;
+};
+
+function startEarly(): Early | null {
+  let remembered;
+  try {
+    remembered = rememberedNodes(localStorage.getItem(NODES_KEY));
+  } catch {
+    return null;
+  }
+  if (remembered === null) return null;
+  const hosts = new Hosts(remembered.self, host);
+  const holds = new Map<string, () => void>();
+  for (const nodeId of remembered.others) {
+    const nodeHost = hosts.for(nodeId);
+    if (nodeHost === undefined) continue;
+    let ref: { release(): void } | undefined;
+    let released = false;
+    // A node offline or gone answers 503 or 404: its host backs off, and nothing asks for it again unless the pool
+    // lists it online.
+    nodeHost.get(NodeObject, {}).then((r) => {
+      const releasable = r as unknown as { release(): void };
+      if (released) releasable.release();
+      else ref = releasable;
+    }, () => {});
+    holds.set(nodeId, () => {
+      released = true;
+      ref?.release();
+    });
+  }
+  return {
+    hosts,
+    held: () => [...holds.keys()],
+    release(nodeId) {
+      for (const [id, release] of holds) {
+        if (nodeId !== undefined && id !== nodeId) continue;
+        release();
+        holds.delete(id);
+      }
+    },
+  };
+}
+
+const early = startEarly();
 
 const NARROW = "(max-width: 760px)";
 const SIDEBAR_KEY = "meddle.sidebar.hidden";
@@ -68,7 +124,19 @@ function Shell({ host, pool, node, view, notice, connected }: {
   useBuildReload(update);
   const alerts = update === null ? NO_ALERTS : buildAlerts(update);
   const nameOf = (nodeId: string) => nodes.find((n) => n.nodeId === nodeId)?.hostname ?? shortId(nodeId);
-  const hosts = useMemo(() => new Hosts(selfId, host), [selfId, host]);
+  // The hosts opened as the page started, when they were opened for this node; new ones otherwise.
+  const hosts = useMemo(() => early !== null && early.hosts.selfId === selfId ? early.hosts : new Hosts(selfId, host), [selfId, host]);
+  /** The other members online, as the sidebar's sources hold them (`usePoolIndex`). */
+  const others = nodes.filter((n) => n.nodeId !== selfId && n.status === "member" && n.online).map((n) => n.nodeId);
+  const othersKey = others.join(" ");
+  // Remembered for the next page, which opens their sockets as it starts.
+  useEffect(() => {
+    try {
+      localStorage.setItem(NODES_KEY, JSON.stringify({ self: selfId, others }));
+    } catch {
+      // a private window, or storage full: the next page asks the pool first
+    }
+  }, [selfId, othersKey]);
   // A node's host was dropped, its backoff ended or it is incompatible: render again, so the views ask anew.
   const [, tick] = useState(0);
   useEffect(() => hosts.onChange(() => tick((n) => n + 1)), [hosts]);
@@ -95,6 +163,23 @@ function Shell({ host, pool, node, view, notice, connected }: {
     setArchivedOpen(!archivedOpen);
   };
   const { index, sources } = usePoolIndex(hosts, pool, (open && archivedOpen) || view.name === "project");
+  // The early holds go once the sources hold their nodes; a remembered node no longer online has its socket closed.
+  // Hosts the shell did not take are closed, holds and all.
+  useEffect(() => {
+    if (early === null) return;
+    if (hosts !== early.hosts) {
+      early.release();
+      early.hosts.close();
+      return;
+    }
+    for (const nodeId of early.held()) {
+      if (index.nodes.has(nodeId)) early.release(nodeId);
+      else if (!others.includes(nodeId)) {
+        early.release(nodeId);
+        hosts.drop(nodeId);
+      }
+    }
+  }, [hosts, index.nodes, othersKey]);
   const openTask: Open = (nodeId, id) => { location.hash = hashOf({ name: "task", nodeId, id }); };
 
   return (

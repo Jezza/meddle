@@ -165,7 +165,13 @@ export const ProjectInfoSchema = Type.Object({
 });
 
 /** `at`: when the event was logged; absent from a node from before it was sent. */
-export const EventSchema = Type.Object({ seq: Type.Number(), message: Type.Unknown(), at: Type.Optional(Type.String()) });
+export const EventSchema = Type.Object({
+  seq: Type.Number(),
+  message: Type.Unknown(),
+  at: Type.Optional(Type.String()),
+  /** Set on an event Compact's shaping cut (`shaper` in src/state/lean.ts): a session's `whole` gives it uncut. */
+  cut: Type.Optional(Type.Boolean()),
+});
 
 export const PermissionModeSchema = Type.Union([
   Type.Literal("default"),
@@ -699,14 +705,23 @@ const LiveSchema = Nullable(Type.Object({
 }));
 export type Live = Type.Static<typeof LiveSchema>;
 
+/**
+ * A task's session: its event log as a window of the newest events, what streams after them, and its earlier events
+ * on request. `view` says what the events are shaped for (`shaper` in src/state/lean.ts): none gives them as logged
+ * (the CLI's), `detailed` without thinking signatures, `compact` also with the input and output of the plain tools
+ * cut, each event it cut marked `cut`. Each view is an object of its own, its window shaped once for all who hold it.
+ */
 export const SessionObject = remote("meddle.session", {
   version: 1,
-  input: Type.Object({ taskId: Type.String() }),
+  input: Type.Object({
+    taskId: Type.String(),
+    view: Type.Optional(Type.Union([Type.Literal("detailed"), Type.Literal("compact")])),
+  }),
   host: hostNamed("node"),
   variants: {
     default: {
       state: {
-        /** The newest 200 events, progress frames (`PROGRESS_KINDS`) left out. */
+        /** The newest 200 events, progress frames (`PROGRESS_KINDS`) left out, in the object's view. */
         window: Type.Array(EventSchema),
         /** The seq of the window's oldest event; 0 when it is empty. */
         fromSeq: Type.Number(),
@@ -718,8 +733,16 @@ export const SessionObject = remote("meddle.session", {
         live: LiveSchema,
       },
       methods: {
-        /** The newest `limit` events (no progress frames) before `beforeSeq`, oldest first. */
+        /** The newest `limit` events (no progress frames) before `beforeSeq`, oldest first, in the object's view. */
         loadEarlier: method(Type.Object({ beforeSeq: Type.Number(), limit: Type.Number() }), Type.Array(EventSchema)),
+        /**
+         * For each tool call id (the first 20), the event that holds it, reduced to its `tool_use` blocks, and the
+         * events holding those blocks' results: oldest first, each once, as `detailed` gives them, never cut. An id
+         * no event holds gives nothing. What a thread refers to and does not hold, fetched without the pages between.
+         */
+        calls: method(Type.Object({ ids: Type.Array(Type.String()) }), Type.Array(EventSchema)),
+        /** The events at `seqs` (the first 400) as `detailed` gives them, never cut: a run's rows opened in Compact. */
+        whole: method(Type.Object({ seqs: Type.Array(Type.Number()) }), Type.Array(EventSchema)),
       },
     },
   },
@@ -762,7 +785,9 @@ export const AgentLogSchema = Type.Object({
 });
 export type AgentLog = Type.Static<typeof AgentLogSchema>;
 
-/** What a `SessionObject` keeps from its task's event log; `lastSeq` counts `stream_event`s too. */
+/**
+ * What a `SessionObject` keeps from its task's event log, shaped for its view; `lastSeq` counts `stream_event`s too.
+ */
 export const SessionViewSchema = Type.Object({
   lastSeq: Type.Number(),
   window: Type.Array(EventSchema),

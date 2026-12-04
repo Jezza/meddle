@@ -1,6 +1,7 @@
 // chord references and state members as Preact hooks.
 import { type Dispatch, type StateUpdater, useEffect, useRef, useState } from "preact/hooks";
 import { createHost, webSocketLink, type AnyContract, type Host, type InputOf, type Readable, type Ref } from "@earendil-works/chord";
+import { isNodeId } from "../../pool/ids";
 import { type View, viewOf } from "./thread-model";
 
 /** A socket to the node the page came from at `path` (`/ws`, `/ws/node/<nodeId>`). */
@@ -160,12 +161,14 @@ type Entry =
  * One client host per node, created on first use over `/ws/node/<nodeId>` and dropped when its socket closes. A dropped
  * node waits out a backoff (1 s doubling to 30 s, from the start again after a socket stayed open 10 s) before `for`
  * opens another; a node whose link protocol differs is `incompatible` and never retried. `onChange` tells the views to
- * re-render whenever a node's status changes.
+ * re-render whenever a node's status changes. Made as the page starts (from the node ids the shell remembered), they
+ * are the shell's when this node is the one remembered, and closed otherwise.
  */
 export class Hosts {
   readonly #entries = new Map<string, Entry>();
   readonly #listeners = new Set<(nodeId: string) => void>();
   readonly #deps: HostsDeps;
+  #closed = false;
 
   constructor(readonly selfId: string, readonly selfHost: Host, deps: Partial<HostsDeps> = {}) {
     this.#deps = { ...browserDeps, ...deps };
@@ -174,6 +177,7 @@ export class Hosts {
   /** The host for `nodeId` (the `/ws` host for this node), opened now if need be; undefined while it may not be. */
   for(nodeId: string): Host | undefined {
     if (nodeId === this.selfId) return this.selfHost;
+    if (this.#closed) return undefined;
     const entry = this.#entries.get(nodeId);
     if (entry?.status === "connecting" || entry?.status === "open") return entry.host;
     if (entry?.status === "backoff" || entry?.status === "incompatible") return undefined;
@@ -183,6 +187,27 @@ export class Hosts {
   status(nodeId: string): HostStatus {
     if (nodeId === this.selfId) return "open";
     return this.#entries.get(nodeId)?.status ?? "idle";
+  }
+
+  /** Closes every host it opened; `for` then opens none. */
+  close(): void {
+    this.#closed = true;
+    const entries = [...this.#entries.values()];
+    // Cleared first, so that the closing sockets' events find no attempt of theirs.
+    this.#entries.clear();
+    for (const entry of entries) if (entry.status === "connecting" || entry.status === "open") entry.host.close().catch(() => {});
+  }
+
+  /**
+   * Closes `nodeId`'s host, if it has one open, and forgets it: `for` opens another, with no backoff. For a node the
+   * page asked for before it knew the node was offline or gone.
+   */
+  drop(nodeId: string): void {
+    const entry = this.#entries.get(nodeId);
+    if (entry === undefined) return;
+    this.#entries.delete(nodeId);
+    if (entry.status === "connecting" || entry.status === "open") entry.host.close().catch(() => {});
+    this.#notify(nodeId);
   }
 
   /** `cb` runs whenever a node's status changes, so views re-render and ask `for` again. Returns the unsubscribe. */
@@ -222,7 +247,7 @@ export class Hosts {
     this.#set(nodeId, entry);
     const delay = backoffMs(failures);
     this.#deps.schedule(() => {
-      if (this.#entries.get(nodeId) === entry) this.#set(nodeId, { status: "idle", failures: entry.failures });
+      if (!this.#closed && this.#entries.get(nodeId) === entry) this.#set(nodeId, { status: "idle", failures: entry.failures });
     }, delay);
   }
 
@@ -234,6 +259,28 @@ export class Hosts {
   #notify(nodeId: string): void {
     for (const cb of this.#listeners) cb(nodeId);
   }
+}
+
+/** Where the shell keeps the pool's node ids (`RememberedNodes`), so that the next page opens their sockets at once. */
+export const NODES_KEY = "meddle.pool.nodes";
+
+/** This node's id and the other online members', as the shell last stored them. */
+export type RememberedNodes = { self: string; others: string[] };
+
+/** What a stored value remembers; null for none, or for anything that is not it (ids are 64 hex digits). */
+export function rememberedNodes(stored: string | null): RememberedNodes | null {
+  if (stored === null || stored === "") return null;
+  let value: unknown;
+  try {
+    value = JSON.parse(stored);
+  } catch {
+    return null;
+  }
+  if (value === null || typeof value !== "object" || Array.isArray(value)) return null;
+  const { self, others } = value as { self?: unknown; others?: unknown };
+  if (typeof self !== "string" || !isNodeId(self) || !Array.isArray(others)) return null;
+  if (!others.every((id): id is string => typeof id === "string" && isNodeId(id))) return null;
+  return { self, others };
 }
 
 /**

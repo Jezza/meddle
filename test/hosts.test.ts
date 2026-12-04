@@ -1,7 +1,8 @@
-// test/hosts.test.ts — the dashboard's per-node hosts: backoff after a failed socket, and incompatible peers.
+// test/hosts.test.ts — the dashboard's per-node hosts: backoff after a failed socket, incompatible peers, and the node
+// ids remembered to open them as the page starts.
 import { test, expect } from "bun:test";
 import type { Host } from "@earendil-works/chord";
-import { Hosts, type HostEvents } from "../src/dashboard/ui/hooks";
+import { Hosts, type HostEvents, rememberedNodes } from "../src/dashboard/ui/hooks";
 
 const SELF = "a".repeat(64);
 const PEER = "b".repeat(64);
@@ -115,5 +116,55 @@ test("events from a replaced attempt are ignored", () => {
   first.events.closed();                               // late duplicate from the old socket
   first.events.mismatch();
   expect(hosts.status(PEER)).toBe("connecting");
+  expect(attempts).toHaveLength(2);
+});
+
+test("rememberedNodes reads what the shell stored, and nothing else", () => {
+  const C = "c".repeat(64);
+  expect(rememberedNodes(JSON.stringify({ self: SELF, others: [PEER, C] }))).toEqual({ self: SELF, others: [PEER, C] });
+  expect(rememberedNodes(JSON.stringify({ self: SELF, others: [] }))).toEqual({ self: SELF, others: [] });
+  for (const bad of [null, "", "{", "[]", "null", JSON.stringify({ self: "abc", others: [] }), JSON.stringify({ self: SELF, others: [PEER, 7] }),
+    JSON.stringify({ self: SELF }), JSON.stringify({ self: SELF.toUpperCase(), others: [] })]) {
+    expect(rememberedNodes(bad)).toBeNull();
+  }
+});
+
+test("closed, Hosts closes what it opened and opens no more", () => {
+  const { hosts, self, attempts, advance, timers } = rig();
+  const C = "c".repeat(64);
+  const a = hosts.for(PEER) as Host & { closed: boolean };
+  attempts[0]!.events.opened();
+  const b = hosts.for(C) as Host & { closed: boolean };
+  let closes = 0;
+  for (const h of [a, b]) {
+    const close = h.close.bind(h);
+    h.close = async () => { closes++; await close(); };
+  }
+  hosts.close();
+  expect([a.closed, b.closed]).toEqual([true, true]);
+  // The sockets' own close afterwards closes nothing again, and starts no backoff.
+  for (const attempt of attempts) attempt.events.closed();
+  expect(closes).toBe(2);
+  expect(timers).toHaveLength(0);
+  expect(hosts.for(PEER)).toBeUndefined();
+  expect(attempts).toHaveLength(2);
+  advance(60_000);
+  expect(hosts.for(C)).toBeUndefined();
+  expect(attempts).toHaveLength(2);
+  // This node's own host is not Hosts' to close.
+  expect(hosts.for(SELF)).toBe(self);
+  expect(self.closed).toBe(false);
+});
+
+test("a dropped node's host is closed and forgotten: the next for opens another at once", () => {
+  const { hosts, attempts, changes } = rig();
+  const a = hosts.for(PEER) as Host & { closed: boolean };
+  hosts.drop(PEER);
+  expect(a.closed).toBe(true);
+  expect(hosts.status(PEER)).toBe("idle");
+  expect(changes).toContain(PEER);
+  attempts[0]!.events.closed();
+  expect(hosts.status(PEER)).toBe("idle");
+  expect(hosts.for(PEER)).not.toBe(a);
   expect(attempts).toHaveLength(2);
 });

@@ -2,7 +2,10 @@ import { test, expect } from "bun:test";
 import type { Attachment } from "../src/blobs/attachment";
 import { promptEvent } from "../src/engine/session";
 import { openDb } from "../src/store/db";
-import { appendEvent, latestEventOfType, latestEventWithField, listEvents, listEventsOfKinds, listEventsTail, listPromptAttachments } from "../src/store/events";
+import {
+  appendEvent, findCall, findResults, latestEventOfType, latestEventWithField, listEvents, listEventsAt, listEventsOfKinds, listEventsTail,
+  listPromptAttachments,
+} from "../src/store/events";
 test("unknown message shapes are stored verbatim with sequence numbers", () => {
   const db = openDb(":memory:");
   expect(appendEvent(db, "t", { type: "assistant", uuid: "u1" })).toBe(1);
@@ -114,4 +117,37 @@ test("listEventsOfKinds returns only the task's events of those type:subtype kin
   appendEvent(db, "u", { type: "system", subtype: "task_started" });
   expect(listEventsOfKinds(db, "t", ["system:task_started", "meddle:turn_started"]).map((e) => e.seq)).toEqual([1, 3, 5]);
   expect(listEventsOfKinds(db, "t", [])).toEqual([]);
+});
+
+test("listEventsAt gives the events at those seqs in seq order, skipping a seq with none", () => {
+  const db = openDb(":memory:");
+  for (let i = 1; i <= 5; i++) appendEvent(db, "t", { type: "user", n: i });
+  appendEvent(db, "u", { type: "user", n: 0 });
+  expect(listEventsAt(db, "t", [4, 9, 2]).map((e) => [e.seq, (e.message as { n: number }).n])).toEqual([[2, 2], [4, 4]]);
+  expect(listEventsAt(db, "t", [])).toEqual([]);
+});
+
+test("findCall finds the event holding the call, not one whose text merely mentions its id", () => {
+  const db = openDb(":memory:");
+  appendEvent(db, "t", { type: "assistant", message: { content: [{ type: "text", text: 'see "toolu_a"' }] } });
+  appendEvent(db, "t", { type: "user", message: { content: [{ type: "tool_result", tool_use_id: "toolu_a", content: "x" }] } });
+  appendEvent(db, "t", { type: "assistant", message: { content: [{ type: "text", text: "go" }, { type: "tool_use", id: "toolu_a", name: "Bash", input: {} }] } });
+  appendEvent(db, "u", { type: "assistant", message: { content: [{ type: "tool_use", id: "toolu_b", name: "Bash", input: {} }] } });
+  expect(findCall(db, "t", "toolu_a")?.seq).toBe(3);
+  expect(findCall(db, "t", "toolu_b")).toBeNull();
+  expect(findCall(db, "t", "toolu_none")).toBeNull();
+});
+
+test("findResults finds the results of those calls after afterSeq only", () => {
+  const db = openDb(":memory:");
+  const result = (id: string) => ({ type: "user", message: { content: [{ type: "tool_result", tool_use_id: id, content: "x" }] } });
+  appendEvent(db, "t", result("toolu_a"));
+  appendEvent(db, "t", { type: "assistant", message: { content: [{ type: "tool_use", id: "toolu_a", name: "Bash", input: {} }] } });
+  appendEvent(db, "t", { type: "user", message: { content: [{ type: "text", text: 'about "toolu_a"' }] } });
+  appendEvent(db, "t", result("toolu_a"));
+  appendEvent(db, "t", result("toolu_c"));
+  appendEvent(db, "t", result("toolu_b"));
+  expect(findResults(db, "t", 2, ["toolu_a", "toolu_b"]).map((e) => e.seq)).toEqual([4, 6]);
+  expect(findResults(db, "t", 0, ["toolu_a"]).map((e) => e.seq)).toEqual([1, 4]);
+  expect(findResults(db, "t", 0, [])).toEqual([]);
 });

@@ -35,8 +35,8 @@ import {
   type Project,
 } from "../projects/project";
 import {
-  latestEventOfType, latestEventWithField, latestMainAssistant, listEvents, listEventsOfKinds, listEventsTail,
-  type EventRecord,
+  findCall, findResults, latestEventOfType, latestEventWithField, latestMainAssistant, listEvents, listEventsAt,
+  listEventsOfKinds, listEventsTail, type EventRecord,
 } from "../store/events";
 import { getTask, getTaskSettings, listArchivedTasks, listLiveTasks, listTasks, newId } from "../store/records";
 import { TurnsHeld, UNQUEUED_AS_ASKED, UNQUEUED_BY_USER, type MoveState, type TaskRunner, type TaskState } from "../tasks/durable";
@@ -52,6 +52,7 @@ import { activeUsage as activeUsageNow, tokenUsages } from "../token-usage";
 import { gated } from "../update/gate";
 import { VERSION } from "../version";
 import { AGENT_EVENT_KINDS, EMPTY_AGENT_LOG, foldAgentLog, runningCount, servedAgents } from "./agents";
+import { shaper, withoutSignatures } from "./lean";
 import {
   AgentLogSchema,
   BranchSchema,
@@ -113,6 +114,9 @@ const PAUSED_BY_USER = "you paused it";
  */
 const SLOW_REFRESH_MS = 60_000;
 const WINDOW_SIZE = 200;
+/** How many calls a session's `calls` answers for, and how many events its `whole` gives, at a time. */
+const MAX_CALLS = 20;
+const MAX_WHOLE = 400;
 /** The most changes of a project's memory history one `memoryHistory` call answers. */
 const MEMORY_HISTORY_MAX = 200;
 /** The most commits `ProjectObject.olderGraph` lists. */
@@ -1084,19 +1088,24 @@ export function createNodeHost(deps: NodeHostDeps): Host {
     }, deps.inputHold, ["changeDiff", "changeFile", "workspaceFile"]);
   });
 
-  host.serve(SessionObject, ({ taskId }, _principal, self) => {
+  // A session's events are shaped for its view (`shaper`) once, where they enter: as its view cell takes them in, and
+  // in `loadEarlier`'s answer (`calls` and `whole` answer uncut in every view). Stream deltas pass as they are: only
+  // `live` reads them.
+  host.serve(SessionObject, ({ taskId, view: kind }, _principal, self) => {
+    const shape = shaper(kind);
+    const shaped = (events: readonly EventRecord[]) => events.map((e) => (isStreamEvent(e) ? e : shape(e)));
     const view = self.state("view", SessionViewSchema, {
       init: () => {
         runner.state(taskId); // an unknown task fails the activation
         // The window's events, then the stream deltas after the newest of them, which make up `live`.
         const tail = listEventsTail(db, taskId, { limit: WINDOW_SIZE, excludeTypes: [...PROGRESS_KINDS] });
         const streaming = listEvents(db, taskId, { fromSeq: (tail.at(-1)?.seq ?? 0) + 1 });
-        return foldSession(EMPTY_SESSION, [...tail, ...streaming]);
+        return foldSession(EMPTY_SESSION, shaped([...tail, ...streaming]));
       },
     });
     const catchUp = (ctx: Ctx) => {
       const fresh = listEvents(db, taskId, { fromSeq: view.value.lastSeq + 1 });
-      if (fresh.length > 0) view.replace(ctx, foldSession(view.value, fresh));
+      if (fresh.length > 0) view.replace(ctx, foldSession(view.value, shaped(fresh)));
     };
     self.on("events", events, (event, ctx) => { if (event.taskId === taskId) catchUp(ctx); });
     self.task(async (ctx) => catchUp(ctx));
@@ -1108,8 +1117,25 @@ export function createNodeHost(deps: NodeHostDeps): Host {
       live: self.derive([view], (v) => v.live),
       loadEarlier: async ({ beforeSeq, limit }) => {
         if (beforeSeq <= 1 || limit <= 0) return [];
-        return listEventsTail(db, taskId, { beforeSeq, limit, excludeTypes: [...PROGRESS_KINDS] });
+        return shaped(listEventsTail(db, taskId, { beforeSeq, limit, excludeTypes: [...PROGRESS_KINDS] }));
       },
+      calls: async ({ ids }) => {
+        const found = new Map<number, EventRecord>();
+        for (const id of ids.slice(0, MAX_CALLS)) {
+          const call = findCall(db, taskId, id);
+          if (call === null) continue;
+          const inner = (call.message as { message?: { content?: unknown[] } }).message ?? {};
+          const uses = (inner.content ?? []).filter((b): b is { type: "tool_use"; id: string } =>
+            (b as { type?: unknown } | null)?.type === "tool_use" && typeof (b as { id?: unknown }).id === "string");
+          // The call alone: the text and thinking beside it belong to the events around it, which the thread pages to.
+          const alone = { ...(call.message as object), message: { ...inner, content: uses } };
+          found.set(call.seq, { ...call, message: alone });
+          for (const result of findResults(db, taskId, call.seq, uses.map((u) => u.id))) found.set(result.seq, result);
+        }
+        // Never cut: a fetched call stands apart from the window, where no opened run would ask for it whole.
+        return [...found.values()].sort((a, b) => a.seq - b.seq).map(withoutSignatures);
+      },
+      whole: async ({ seqs }) => listEventsAt(db, taskId, seqs.slice(0, MAX_WHOLE)).map(withoutSignatures),
     };
   });
 
@@ -1363,7 +1389,7 @@ type StreamEvent = {
   delta?: { type?: string; text?: string; thinking?: string };
 };
 
-function isStreamEvent(e: EventRecord): boolean {
+function isStreamEvent(e: { message: unknown }): boolean {
   return (e.message as Message).type === "stream_event";
 }
 
@@ -1372,7 +1398,7 @@ function isStreamEvent(e: EventRecord): boolean {
  * thinking delta goes to `live` instead, and the start of a content block says which kind streams; the next other
  * event clears it.
  */
-function foldSession(view: SessionView, events: EventRecord[]): SessionView {
+function foldSession(view: SessionView, events: ReadonlyArray<SessionView["window"][number]>): SessionView {
   let window = view.window;
   let live = view.live;
   const added: SessionView["window"] = [];

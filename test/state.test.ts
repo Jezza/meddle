@@ -12,7 +12,7 @@ import { getProject, setDefaultBranch } from "../src/projects/project";
 import { readManifest, type TaskManifest } from "../src/tasks/manifest";
 import { createHash } from "node:crypto";
 import { remoteReason } from "../src/pool/object";
-import { chmod, mkdir, writeFile } from "node:fs/promises";
+import { chmod, mkdir, mkdtemp, readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { paths, type NodeConfig } from "../src/config";
 import { commitOf, jj } from "../src/jj";
@@ -371,6 +371,141 @@ test("a session's live says which block streams, a thinking block with no text a
     const again = await host.get(SessionObject, { taskId: id });
     expect(again.live.value).toEqual({ text: "Let me look.", thinking: "", block: "tool_use", tool: "Bash" });
     again.release();
+    node.release();
+  } finally {
+    await close();
+  }
+});
+
+/** An assistant event holding one call, and a user event holding its result. */
+const callEvent = (id: string, name: string, input: object, before: object[] = []) =>
+  ({ type: "assistant", message: { id: `m-${id}`, content: [...before, { type: "tool_use", id, name, input }] }, parent_tool_use_id: null });
+const resultEvent = (id: string, content: unknown) =>
+  ({ type: "user", message: { role: "user", content: [{ type: "tool_result", tool_use_id: id, content }] }, parent_tool_use_id: null });
+const blocksOfEvent = (e: { message: unknown }) => (e.message as { message: { content: Array<Record<string, unknown>> } }).message.content;
+
+test("a session held for Detailed has no thinking signatures; held plain, it has them", async () => {
+  const { client, db, project, close } = await connect();
+  try {
+    const node = await client.get(NodeObject, {});
+    const { id } = (await node.createTask({ title: "t", projects: [{ id: project.id }] })).manifest;
+    appendEvent(db, id, { type: "assistant", message: { id: "m1", content: [{ type: "thinking", thinking: "hm", signature: "s".repeat(500) }] } });
+    const plain = await client.get(SessionObject, { taskId: id });
+    const detailed = await client.get(SessionObject, { taskId: id, view: "detailed" });
+    expect(blocksOfEvent(plain.window.value[0]!)[0]).toEqual({ type: "thinking", thinking: "hm", signature: "s".repeat(500) });
+    expect(blocksOfEvent(detailed.window.value[0]!)[0]).toEqual({ type: "thinking", thinking: "hm" });
+    plain.release();
+    detailed.release();
+    node.release();
+  } finally {
+    await close();
+  }
+});
+
+test("a session held for Compact cuts a Bash call and marks it, and whole gives it back", async () => {
+  const { client, db, project, close } = await connect();
+  try {
+    const node = await client.get(NodeObject, {});
+    const { id } = (await node.createTask({ title: "t", projects: [{ id: project.id }] })).manifest;
+    appendEvent(db, id, callEvent("tB", "Bash", { command: "cat big" }, [{ type: "thinking", thinking: "hm", signature: "s".repeat(500) }]));
+    const seq = appendEvent(db, id, resultEvent("tB", "y".repeat(5000)));
+    const session = await client.get(SessionObject, { taskId: id, view: "compact" });
+    const cut = session.window.value.find((e) => e.seq === seq)!;
+    expect(cut.cut).toBe(true);
+    expect(blocksOfEvent(cut)[0]!.content).toBe("y".repeat(300));
+    expect(await session.loadEarlier({ beforeSeq: seq + 1, limit: 10 })).toEqual(session.window.value);
+    const [whole] = await session.whole({ seqs: [seq] });
+    expect(whole!.cut).toBeUndefined();
+    expect(blocksOfEvent(whole!)[0]!.content).toBe("y".repeat(5000));
+    // Whole as Detailed gives it: no signatures.
+    const [call] = await session.whole({ seqs: [seq - 1] });
+    expect(blocksOfEvent(call!)[0]).toEqual({ type: "thinking", thinking: "hm" });
+    // The plain session still gives the events as logged.
+    const plain = await client.get(SessionObject, { taskId: id });
+    expect(plain.window.value.find((e) => e.seq === seq)).toEqual({ seq, message: resultEvent("tB", "y".repeat(5000)), at: expect.any(String) });
+    plain.release();
+    session.release();
+    node.release();
+  } finally {
+    await close();
+  }
+});
+
+test("calls gives a call as its tool_use blocks alone, with its result", async () => {
+  const { client, db, project, close } = await connect();
+  try {
+    const node = await client.get(NodeObject, {});
+    const { id } = (await node.createTask({ title: "t", projects: [{ id: project.id }] })).manifest;
+    const callSeq = appendEvent(db, id, callEvent("toolu_a", "Agent", { description: "look", prompt: "p".repeat(1000) }, [{ type: "text", text: "Starting" }]));
+    const resultSeq = appendEvent(db, id, resultEvent("toolu_a", "launched"));
+    for (let i = 0; i < 250; i++) appendEvent(db, id, { type: "assistant", message: { id: `n${i}`, content: [{ type: "text", text: `${i}` }] } });
+    const session = await client.get(SessionObject, { taskId: id, view: "compact" });
+    expect(session.fromSeq.value).toBeGreaterThan(resultSeq);
+    const got = await session.calls({ ids: ["toolu_a"] });
+    expect(got.map((e) => e.seq)).toEqual([callSeq, resultSeq]);
+    // Whole, even from a session held for Compact: a fetched call stands apart from the window, where no run asks for it.
+    expect(blocksOfEvent(got[0]!)).toEqual([{ type: "tool_use", id: "toolu_a", name: "Agent", input: { description: "look", prompt: "p".repeat(1000) } }]);
+    expect(got.some((e) => e.cut === true)).toBe(false);
+    expect(await session.calls({ ids: ["toolu_none"] })).toEqual([]);
+    session.release();
+    node.release();
+  } finally {
+    await close();
+  }
+});
+
+/** `hello.jsonl` with text streaming before its assistant message: a block's start, then `deltas` one by one. */
+async function streamingFixture(deltas: string[]): Promise<string> {
+  const lines = (await readFile(`${import.meta.dir}/fixtures/hello.jsonl`, "utf8")).split("\n").filter(Boolean).flatMap((l) => {
+    const entry = JSON.parse(l) as { dir: string; line?: string };
+    if (entry.dir !== "out" || entry.line === undefined || (JSON.parse(entry.line) as { type?: string }).type !== "assistant") return [l];
+    const stream = (event: object) => JSON.stringify({ ...entry, line: JSON.stringify({ type: "stream_event", event, parent_tool_use_id: null, uuid: crypto.randomUUID(), session_id: "" }) });
+    return [
+      stream({ type: "content_block_start", index: 0, content_block: { type: "text", text: "" } }),
+      ...deltas.map((text) => stream({ type: "content_block_delta", index: 0, delta: { type: "text_delta", text } })),
+      l,
+    ];
+  });
+  const file = `${await mkdtemp("/tmp/meddle-fixture-")}/streaming.jsonl`;
+  await writeFile(file, `${lines.join("\n")}\n`);
+  return file;
+}
+
+test("a streamed delta leaves the window as it was", async () => {
+  const { client, host, project, close } = await connect(await streamingFixture(["Hel", "lo"]));
+  try {
+    const node = await client.get(NodeObject, {});
+    const { manifest } = await node.createTask({ title: "t", projects: [{ id: project.id }] });
+    const task = await client.get(TaskObject, { id: manifest.id });
+    const session = await host.get(SessionObject, { taskId: manifest.id, view: "compact" });
+    /** The window as each streamed text came: the deltas change only `live`. */
+    const seen: Array<{ text: string; window: unknown }> = [];
+    const stop = session.live.subscribe((live) => { if (live !== null) seen.push({ text: live.text, window: session.window.value }); });
+    await task.prompt({ text: "Reply with the single word ok." });
+    await until(session.window, (w) => (w.at(-1)?.message as { type?: string } | undefined)?.type === "result");
+    stop();
+    expect(seen.map((s) => s.text)).toEqual(["", "Hel", "Hello"]);
+    for (const s of seen) expect(s.window).toBe(seen[0]!.window);
+    session.release();
+    task.release();
+    node.release();
+  } finally {
+    await close();
+  }
+});
+
+test("calls takes 20 ids and whole 400 seqs", async () => {
+  const { client, db, project, close } = await connect();
+  try {
+    const node = await client.get(NodeObject, {});
+    const { id } = (await node.createTask({ title: "t", projects: [{ id: project.id }] })).manifest;
+    const ids = Array.from({ length: 21 }, (_, i) => `toolu_${i}`);
+    const seqs = ids.map((call) => appendEvent(db, id, callEvent(call, "Grep", { pattern: call })));
+    for (let i = 0; i < 380; i++) appendEvent(db, id, { type: "assistant", message: { id: `n${i}`, content: [{ type: "text", text: `${i}` }] } });
+    const session = await client.get(SessionObject, { taskId: id, view: "compact" });
+    expect((await session.calls({ ids })).map((e) => e.seq)).toEqual(seqs.slice(0, 20));
+    expect(await session.whole({ seqs: Array.from({ length: 401 }, (_, i) => i + 1) })).toHaveLength(400);
+    session.release();
     node.release();
   } finally {
     await close();

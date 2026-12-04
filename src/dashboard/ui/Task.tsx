@@ -28,9 +28,9 @@ import { trainOffer } from "./train-model";
 import { UsageMeter } from "./Usage";
 import { contextMeter, readAgo, windowMeter } from "./usage-model";
 import {
-  activity, activityLine, agentEndNote, backgroundMeta, buildThread, callRuns, compactSteps, cwdOf, duration, EDITS, editDiff, exitCode,
-  type Explored, exploredLine, foldSteps, holdsCall, isAgentCall, isLook, isRunning, keyOf, missingCalls, type ShownItem, textLines, toolSummary,
-  toolTarget, type ToolItem, type View, workspaceSource,
+  activity, activityLine, agentEndNote, backgroundMeta, buildThread, callRuns, callsToAsk, compactSteps, cutSeqs, cwdOf, duration, EDITS, editDiff, exitCode,
+  type Explored, exploredLine, foldSteps, holdsCall, isAgentCall, isLook, isRunning, keyOf, sessionView, type ShownItem, textLines,
+  threadEvents, toolSummary, toolTarget, type ToolItem, type View, workspaceSource,
 } from "./thread-model";
 
 type NodeRef = Ref<typeof NodeObject>;
@@ -40,6 +40,10 @@ type Pending = TaskRef["pending"]["value"][number];
 type LogEvent = SessionRef["window"]["value"][number];
 
 const EARLIER_PAGE = 200;
+/** How many events one `whole` call asks for: as many as the session gives at a time. */
+const WHOLE_PAGE = 400;
+/** How many calls one `calls` call asks for: as many as the session answers for at a time. */
+const CALLS_PAGE = 20;
 /** How far below the top of the thread a row the thread was led to comes, in pixels. */
 const ARRIVAL_MARGIN = 8;
 /** Lines added and removed, at most, for a change's row to open by itself and show its diff. */
@@ -72,19 +76,35 @@ export function TaskView({ hosts, pool, nodeId, taskId, tab }: { hosts: Hosts; p
   return <TaskOnline host={host} pool={pool} taskId={taskId} tab={tab} />;
 }
 
+/**
+ * A task on a reachable node: its objects held, its session the one shaped for the thread's view (`sessionView`). The
+ * view is chosen here, so that picking another holds that view's session; while it loads, only the thread waits.
+ */
 function TaskOnline({ host, pool, taskId, tab }: { host: Host; pool: PoolRef; taskId: string; tab: Tab }) {
+  /** How the thread shows, as this browser last picked. */
+  const [view, setView] = useState(storedView);
+  const pickView = (next: View) => { storeView(next); setView(next); };
   const node = useObject(host, NodeObject, {});
   const task = useObject(host, TaskObject, { id: taskId });
-  const session = useObject(host, SessionObject, { taskId });
+  const session = useObject(host, SessionObject, { taskId, view: sessionView(view) });
+  /** The task whose session has been shown here: a session asked for again (another view) leaves its head standing. */
+  const shown = useRef<string | null>(null);
   const error = node.error ?? task.error ?? session.error;
   if (error !== undefined) return <><PaneHead><span class="muted">Task</span></PaneHead><p class="pane-note error">{error}</p></>;
-  if (node.ref === undefined || task.ref === undefined || session.ref === undefined) {
+  if (node.ref === undefined || task.ref === undefined || (session.ref === undefined && shown.current !== taskId)) {
     return <><PaneHead><span class="muted">Loading task…</span></PaneHead></>;
   }
-  return <TaskLoaded node={node.ref} pool={pool} task={task.ref} session={session.ref} tab={tab} />;
+  shown.current = taskId;
+  return <TaskLoaded node={node.ref} pool={pool} task={task.ref} session={session.ref} tab={tab} view={view} onView={pickView} />;
 }
 
-function TaskLoaded({ node, pool, task, session, tab }: { node: NodeRef; pool: PoolRef; task: TaskRef; session: SessionRef; tab: Tab }) {
+function TaskLoaded({ node, pool, task, session, tab, view, onView }: {
+  node: NodeRef; pool: PoolRef; task: TaskRef;
+  /** The session for the thread's view; undefined while another view's is being held. */
+  session: SessionRef | undefined;
+  tab: Tab;
+  view: View; onView(view: View): void;
+}) {
   const manifest = useValue(task.manifest);
   const state = useValue(task.state);
   const pending = useValue(task.pending);
@@ -117,9 +137,6 @@ function TaskLoaded({ node, pool, task, session, tab }: { node: NodeRef; pool: P
   // The changes show only for a task with a project, live here: `changes` is [] otherwise.
   const switchable = manifest.projects.length > 0 && changes.length > 0;
   const showChanges = switchable && tab === "changes";
-  /** How the thread shows, as this browser last picked. */
-  const [view, setView] = useState(storedView);
-  const pickView = (next: View) => { storeView(next); setView(next); };
   // What the composer holds, its text and its files, here so that a failed prompt's Edit can put them back. Both are
   // kept by task id, so that they are still there after another task (or a reload), and follow the task when it moves to
   // another node.
@@ -136,24 +153,31 @@ function TaskLoaded({ node, pool, task, session, tab }: { node: NodeRef; pool: P
     drafts.restore(f.attachments);
     box.current?.focus();
   };
+  /** What follows the thread's items: what waits on you, the queued prompts, the prompts that could not be sent. */
+  const after = <>
+    {pending.map((p) => <PendingPanel key={p.requestId} task={task} pending={p} />)}
+    {queued.map((prompt, i) => <Queued key={i} task={task} prompt={prompt} />)}
+    {!archived && failed.map((f) => (
+      <FailedMessage key={f.id} task={task} failed={f} disabled={moving} onSent={() => dropFailed(f.id)} onEdit={() => editFailed(f)} />
+    ))}
+  </>;
   return (
     <div class="task">
       <TaskHead task={task} nodes={nodes} nodeId={nodeId} title={manifest.title} state={state} pendingCount={pending.length} moving={moving}
         partly={acceptance === "partly" && !archived && state !== "moved"} queue={queue} merge={manifest.merge !== undefined}
-        projects={manifest.projects.length} noRestore={noRestore} view={view} onView={pickView}
+        projects={manifest.projects.length} noRestore={noRestore} view={view} onView={onView}
         changes={switchable ? { count: changeCount(changes), on: showChanges } : null} />
       {move !== null && <MoveBanner task={task} move={move} to={nameOf(move.to)} />}
       {showChanges ? <Changes task={task} /> : state === "moved" ? (
         <p class="pane-note">Moved to {movedTo === null ? "another node" : <a href={hashOf({ name: "task", nodeId: movedTo, id: manifest.id })}>{nameOf(movedTo)}</a>}.</p>
+      ) : session === undefined ? (
+        // Another view's session is on its way: the thread starts over with it, and what waits on you stays meanwhile.
+        <div class="thread-scroll"><div class="thread">{after}</div></div>
       ) : (
-        <Thread task={task} session={session} readOnly={archived} working={state === "running"} turnLive={live || state === "moving"} view={view}
-          agents={agents} focus={focus} setFocus={setFocus} after={<>
-          {pending.map((p) => <PendingPanel key={p.requestId} task={task} pending={p} />)}
-          {queued.map((prompt, i) => <Queued key={i} task={task} prompt={prompt} />)}
-          {!archived && failed.map((f) => (
-            <FailedMessage key={f.id} task={task} failed={f} disabled={moving} onSent={() => dropFailed(f.id)} onEdit={() => editFailed(f)} />
-          ))}
-        </>} />
+        // Keyed by its session, so that its own state (earlier pages, whole events, fetched calls) starts over with
+        // another.
+        <Thread key={sessionView(view)} task={task} session={session} readOnly={archived} working={state === "running"}
+          turnLive={live || state === "moving"} view={view} agents={agents} focus={focus} setFocus={setFocus} after={after} />
       )}
       {/* The thread holds what waits on you; beside the changes, it waits beneath them. */}
       {showChanges && pending.length > 0 && (
@@ -383,11 +407,52 @@ function Thread({ task, session, readOnly, working, turnLive, view, agents, focu
   const agentsRunning = useOptionalValue(task, "agentsRunning") ?? 0;
   /** Every event seen since the view opened: the window slides past events, and "load earlier" adds older ones. */
   const [seen, setSeen] = useState<Map<number, LogEvent>>(() => new Map());
+  /**
+   * The cut events fetched whole as a run opened in Compact, by seq. They stand over the window's and the pages' for as
+   * long as the thread is mounted, so a window that slides on does not cut them again.
+   */
+  const [whole, setWhole] = useState<Map<number, LogEvent>>(() => new Map());
+  /** The seqs asked for whole, so that a run opened again (or another holding the same rows) asks for none twice. */
+  const askedWhole = useRef(new Set<number>());
+  /**
+   * The calls the thread refers to and did not hold, fetched apart (`calls`), with their results, by seq. Kept apart
+   * from the window and its pages, so that "Load earlier" still goes on from the oldest of those.
+   */
+  const [strays, setStrays] = useState<Map<number, LogEvent>>(() => new Map());
+  /** The calls asked for: one that no event holds is asked for once, and then left out. */
+  const askedCalls = useRef(new Set<string>());
   const [noneEarlier, setNoneEarlier] = useState(false);
   const action = useAction();
+  /** The fetches of whole events and of missing calls, whose failure shows where a failed "Load earlier" does. */
+  const fetches = useAction();
   useEffect(() => setSeen((prev) => merged(prev, window)), [window]);
 
-  const events = useMemo(() => [...merged(seen, window).values()].sort((a, b) => a.seq - b.seq), [seen, window]);
+  /** The window and its pages. */
+  const loaded = useMemo(() => merged(seen, window), [seen, window]);
+  const events = useMemo(() => threadEvents(loaded.values(), whole, strays), [loaded, whole, strays]);
+  /** The seqs of the loaded events that came cut, and have not come whole yet (a stray is never cut). */
+  const cut = useMemo(
+    () => new Set(events.flatMap((e) => (e.cut === true && loaded.has(e.seq) ? [e.seq] : []))),
+    [events, loaded],
+  );
+  const askWhole = useRef((_steps: readonly ToolItem[]) => {});
+  askWhole.current = (steps) => {
+    const seqs = cutSeqs(steps, cut).filter((seq) => !askedWhole.current.has(seq));
+    if (seqs.length === 0) return;
+    for (const seq of seqs) askedWhole.current.add(seq);
+    void fetches.run(async () => {
+      try {
+        for (let i = 0; i < seqs.length; i += WHOLE_PAGE) {
+          const got = await session.whole({ seqs: seqs.slice(i, i + WHOLE_PAGE) });
+          setWhole((prev) => merged(prev, got));
+        }
+      } catch (err) {
+        // Asked for again the next time a run holding them opens; those that came are no longer cut.
+        for (const seq of seqs) askedWhole.current.delete(seq);
+        throw err;
+      }
+    });
+  };
   const items = useMemo(() => buildThread(events), [events]);
   const blocks = useMemo(() => blocksOf(view === "compact" ? compactSteps(items) : foldSteps(items, view === "raw")), [items, view]);
   const byCall = useMemo(() => new Map(agents.map((a) => [a.toolUseId, a])), [agents]);
@@ -395,8 +460,14 @@ function Thread({ task, session, readOnly, working, turnLive, view, agents, focu
   const ctx = useMemo((): ThreadContext => ({
     cwd: cwdOf(events), view, task: readOnly ? null : task, agents: byCall, focused: focus?.toolUseId || null,
     focus: (toolUseId) => setFocus(toolUseId === null ? null : aim(toolUseId, agents)),
+    whole: (steps) => askWhole.current(steps),
   }), [events, view, task, readOnly, byCall, agents, focus, setFocus]);
-  const oldest = events[0]?.seq;
+  /** Where "Load earlier" goes on from: the oldest of the window and its pages, never a stray. */
+  const oldest = useMemo(() => {
+    let min: number | undefined;
+    for (const seq of loaded.keys()) if (min === undefined || seq < min) min = seq;
+    return min;
+  }, [loaded]);
 
   // Kept at the bottom while you are there; left alone while you read further up.
   const scroller = useRef<HTMLDivElement>(null);
@@ -418,11 +489,31 @@ function Thread({ task, session, readOnly, working, turnLive, view, agents, focu
     return () => keep.disconnect();
   }, []);
 
-  // Earlier events load in one loop at a time, page by page, for as long as any of three reasons stands and earlier
+  // The calls the events refer to and do not hold (`callsToAsk`), so that what an agent ran would land in the main
+  // thread, are fetched apart rather than paged to: each asked for once, 20 at a time. A fetched call's own references
+  // (an agent's call inside another's) are asked for at the next pass.
+  useEffect(() => {
+    const ids = callsToAsk(events, askedCalls.current);
+    if (ids.length === 0) return;
+    for (const id of ids) askedCalls.current.add(id);
+    void fetches.run(async () => {
+      for (let i = 0; i < ids.length; i += CALLS_PAGE) {
+        const some = ids.slice(i, i + CALLS_PAGE);
+        try {
+          const got = await session.calls({ ids: some });
+          if (got.length > 0) setStrays((prev) => merged(prev, got));
+        } catch (err) {
+          // Not answered, so not asked: asked for again once the events change.
+          for (const id of ids.slice(i)) askedCalls.current.delete(id);
+          throw err;
+        }
+      }
+    });
+  }, [events]);
+
+  // Earlier events load in one loop at a time, page by page, for as long as either of two reasons stands and earlier
   // events remain:
   // - "Load earlier" asks for one page;
-  // - the loaded events refer to a call that is not in (`missingCalls`), so what an agent ran would land in the main
-  //   thread;
   // - a pick (`focus`) leads to an agent's row: back to the outermost holding agent's start, then on until its call
   //   (which comes before the start) is in. The row opens as soon as they are, while the loop may go on for the rest.
   // A pick or new events while it loads lead the same loop on (it reads both afresh at each page). Each page goes
@@ -437,7 +528,6 @@ function Thread({ task, session, readOnly, working, turnLive, view, agents, focu
   const followed = useRef(focus);
   const loading = useRef(false);
   const [arrived, setArrived] = useState<Focus | null>(null);
-  const missing = useMemo(() => missingCalls(events).length > 0, [events]);
   /** The pick the thread has yet to lead to; null for none. */
   const picked = () => {
     const pick = target.current;
@@ -449,7 +539,7 @@ function Thread({ task, session, readOnly, working, turnLive, view, agents, focu
   };
   const load = (onePage: boolean) => {
     const start = noneEarlier || oldest === undefined || oldest <= 1 ? undefined : oldest;
-    if (loading.current || (!onePage && picked() === null && (start === undefined || !missing))) return;
+    if (loading.current || (!onePage && picked() === null)) return;
     loading.current = true;
     void action.run(async () => {
       let pages: readonly LogEvent[] = [];
@@ -458,15 +548,15 @@ function Thread({ task, session, readOnly, working, turnLive, view, agents, focu
         if (shown.length > 0) setSeen((prev) => merged(prev, shown));
       };
       try {
-        const loaded = () => [...pages, ...latest.current];
+        const held = () => [...pages, ...latest.current];
         for (let from = start, asked = onePage; ; asked = false) {
           const pick = picked();
-          const short = pick !== null && from !== undefined && (from > pick.seq || !holdsCall(loaded(), pick.holder));
+          const short = pick !== null && from !== undefined && (from > pick.seq || !holdsCall(held(), pick.holder));
           if (pick !== null && !short) {
             show();
             arrive(pick);
           }
-          if (from === undefined || !(asked || short || missingCalls(loaded()).length > 0)) break;
+          if (from === undefined || !(asked || short)) break;
           const earlier = await session.loadEarlier({ beforeSeq: from, limit: EARLIER_PAGE });
           const next = earlier[0]?.seq;
           // A page that does not reach further back (never one from a node that keeps to `loadEarlier`) ends it too.
@@ -513,7 +603,7 @@ function Thread({ task, session, readOnly, working, turnLive, view, agents, focu
         {oldest !== undefined && oldest > 1 && !noneEarlier && (
           <button class="earlier" disabled={action.busy} onClick={() => load(true)}>Load earlier</button>
         )}
-        {action.error !== null && <p class="error">{action.error}</p>}
+        {(action.error ?? fetches.error) !== null && <p class="error">{action.error ?? fetches.error}</p>}
         {blocks.length === 0 && !tail && <p class="muted empty">{readOnly ? "Nothing in this task's log." : "Nothing yet: send a prompt below."}</p>}
         <AgentRuns.Provider value={turnLive}>
           {blocks.map((b, i) => (
@@ -595,8 +685,8 @@ export function Markdown({ text }: { text: string }) {
 
 /**
  * What every row in the thread reads: the session's working directory (paths show relative to it), the view,
- * the task, whose workspace a large file's diff opens from, and its agents, which an Agent row's state and numbers
- * come from.
+ * the task, whose workspace a large file's diff opens from, its agents, which an Agent row's state and numbers
+ * come from, and where a run opened in Compact asks for its rows whole.
  */
 type ThreadContext = {
   cwd: string; view: View; task: TaskRef | null;
@@ -606,8 +696,12 @@ type ThreadContext = {
   focused: string | null;
   /** Leads the thread to the row of an agent's call (as picking it in the agent list does); null lets go of it. */
   focus(toolUseId: string | null): void;
+  /** Asks for the cut events under `steps` whole; nothing to do where none is cut. */
+  whole(steps: readonly ToolItem[]): void;
 };
-const ThreadView = createContext<ThreadContext>({ cwd: "", view: "detailed", task: null, agents: new Map(), focused: null, focus: () => {} });
+const ThreadView = createContext<ThreadContext>({
+  cwd: "", view: "detailed", task: null, agents: new Map(), focused: null, focus: () => {}, whole: () => {},
+});
 
 /**
  * Whether what holds a row still runs: the agent whose row holds it, or at the top the task's turn (`Thread`'s
@@ -668,14 +762,19 @@ function ShownView({ item }: { item: ShownItem }) {
 
 /**
  * A run of calls in Compact: one small line counting them; open, their rows as Detailed draws them. Its rows render
- * closed too, so the agent list's pick finds an agent's row in it and opens the line with it.
+ * closed too, so the agent list's pick finds an agent's row in it and opens the line with it. Open (by a click or a
+ * pick), it asks for its rows' cut events whole, and for those of calls that join it while it is open; its rows show
+ * what is there until they land.
  */
 function RunLine({ steps }: { steps: readonly ToolItem[] }) {
   const ctx = useContext(ThreadView);
   const detailed = useMemo((): ThreadContext => ({ ...ctx, view: "detailed" }), [ctx]);
   const items = useMemo(() => foldSteps(steps), [steps]);
+  const box = useRef<HTMLDetailsElement>(null);
+  const { whole } = ctx;
+  useEffect(() => { if (box.current?.open === true) whole(steps); }, [steps, whole]);
   return (
-    <details class="call-run">
+    <details class="call-run" ref={box} onToggle={(e) => { if (e.currentTarget.open) whole(steps); }}>
       <summary>{steps.length} {steps.length === 1 ? "tool" : "tools"}</summary>
       <div class="sub"><ThreadView.Provider value={detailed}><Items items={items} /></ThreadView.Provider></div>
     </details>

@@ -1458,8 +1458,9 @@ A task opens beside the sidebar: its title (✎ renames it), state (a queued tas
 train's icon, as a partly accepted one says so; it links to the train page) and actions (Interrupt, Retry, Archive,
 then Accept, or Unqueue for a queued task; Restore and Delete for an archived one; unlike Archive, which only an idle
 task has, Accept also shows while a turn runs, since a running task can be queued), its thread with the assistant's
-text as Markdown and each run of tool calls folded into one line (a prompt of the train's is marked as meddle's), what
-waits on you inline (Allow, Edit & allow, Deny, Deny & interrupt; a question's options), the messages it
+text as Markdown and each run of tool calls folded into one line, its plain calls' input and output fetched cut to 300
+characters until it is opened (a prompt of the train's is marked as meddle's), what waits on you inline (Allow, Edit &
+allow, Deny, Deny & interrupt; a question's options), the messages it
 was sent and has not taken yet (`queued`), its subagents (below), the composer (Queue while a turn runs, Send otherwise),
 and a bar with its projects, its node, its bookmark, its context (the tokens its latest API call sent, over the model's
 window) and the 5-hour and 7-day plan usage of the login its node's next turn uses (the latest reading turns there got;
@@ -1499,7 +1500,8 @@ tasks the pool knows are queued. There is no history: what landed is on the bran
 
 Another node's tasks open through the pool: the browser opens `/ws/node/<node id>` on the node it loaded the page
 from, and that node carries the socket to the other one over iroh. A node that is not a member answers 404 and an
-offline member 503.
+offline member 503. The browser remembers which members were online, and the next page opens their sockets as it
+starts rather than once the pool has answered; one no longer online has its socket closed.
 
 While a rollout drains, a bar over the pane says which build it rolls out, how long it has left, and what it waits
 on: each node still fetching or checking the binary, and each task whose turn it waits for (linked). From the moment

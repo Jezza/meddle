@@ -1,8 +1,9 @@
 // test/thread-model.test.ts
 import { test, expect } from "bun:test";
 import {
-  activity, activityLine, agentEndNote, backgroundMeta, buildThread, callRuns, compactSteps, cwdOf, duration, editDiff, exitCode, exploredLine, foldSteps,
-  holdsCall, isRunning, keyOf, missingCalls, relativePath, toolSummary, toolTarget, type ThreadItem, type ToolItem, viewOf, workspaceSource,
+  activity, activityLine, agentEndNote, backgroundMeta, buildThread, callRuns, callsToAsk, compactSteps, cwdOf, duration, editDiff, exitCode, exploredLine, foldSteps,
+  cutSeqs, holdsCall, isRunning, keyOf, missingCalls, relativePath, sessionView, threadEvents, toolSummary, toolTarget, type ThreadItem, type ToolItem,
+  viewOf, workspaceSource,
 } from "../src/dashboard/ui/thread-model";
 import type { Attachment } from "../src/blobs/attachment";
 
@@ -115,7 +116,7 @@ test("a token fault renders as a status line", () => {
 });
 
 const tool = (name: string, input: unknown, result?: ToolItem["result"]): ToolItem =>
-  ({ kind: "tool", name, input, toolUseId: `${name}${JSON.stringify(input)}`, children: [], ...(result && { result }) });
+  ({ kind: "tool", name, input, toolUseId: `${name}${JSON.stringify(input)}`, seqs: [], children: [], ...(result && { result }) });
 const done = { text: "", isError: false };
 
 test("foldSteps folds runs of calls that only look, with their thinking, and leaves every other call a row", () => {
@@ -690,4 +691,50 @@ test("Claude Code's echo of your message or a task's notice adds nothing: the lo
     { seq: 3, message: { type: "user", message: { role: "user", content: "<task-notification>\n<task-id>a1</task-id>\n</task-notification>" }, isReplay: true, origin: { kind: "task-notification" }, parent_tool_use_id: null } },
   ]);
   expect(items).toEqual([{ kind: "user", text: "steer", attachments: [] }]);
+});
+
+test("a tool item records the events it came from", () => {
+  const said = { seq: 4, message: { type: "system", subtype: "status", status: null } };
+  const [done] = buildThread([call(3, "tB", "Bash", { command: "ls" }), said, answer(5, "tB", "ok")]) as [ToolItem];
+  expect(done.seqs).toEqual([3, 5]);
+  const [running] = buildThread([call(3, "tB", "Bash", { command: "ls" })]) as [ToolItem];
+  expect(running.seqs).toEqual([3]);
+});
+
+test("cutSeqs finds the cut events under steps, agents' rows included", () => {
+  const items = buildThread([
+    call(2, "tA", "Agent", { description: "look" }),
+    call(4, "tB", "Bash", { command: "ls" }, "tA"),
+    answer(5, "tB", "ok", "tA"),
+    answer(9, "tA", "done"),
+  ]);
+  expect(items).toHaveLength(1);
+  expect(cutSeqs(items, new Set([4, 5, 9, 20]))).toEqual([4, 5, 9]);
+  expect(cutSeqs(items, new Set())).toEqual([]);
+});
+
+test("threadEvents keeps a whole event over the loaded one, and a stray only where nothing is loaded", () => {
+  const cut5 = { seq: 5, message: "cut", cut: true };
+  const whole5 = { seq: 5, message: "whole" };
+  const loaded6 = { seq: 6, message: "loaded" };
+  const stray2 = { seq: 2, message: "stray" };
+  const stray6 = { seq: 6, message: "stray" };
+  const events = threadEvents([loaded6, cut5], new Map([[5, whole5]]), new Map([[2, stray2], [6, stray6]]));
+  expect(events.map((e) => e.seq)).toEqual([2, 5, 6]);
+  expect(events[1]).toBe(whole5);
+  expect(events[2]).toBe(loaded6);
+});
+
+test("sessionView", () => {
+  expect(sessionView("compact")).toBe("compact");
+  expect(sessionView("detailed")).toBe("detailed");
+  expect(sessionView("raw")).toBe("detailed");
+});
+
+const say = (seq: number, text: string) => ({ seq, message: { type: "assistant", message: { id: `m${seq}`, content: [{ type: "text", text }] }, parent_tool_use_id: null } });
+test("a missing call is asked for once", () => {
+  const events = [say(4, "Waiting"), call(5, "tB", "Bash", { command: "ls" }, "toolu_a")];
+  expect(callsToAsk(events, new Set())).toEqual(["toolu_a"]);
+  expect(callsToAsk(events, new Set(["toolu_a"]))).toEqual([]);
+  expect(callsToAsk([call(1, "toolu_a", "Agent", { description: "x" }), ...events], new Set())).toEqual([]);
 });
