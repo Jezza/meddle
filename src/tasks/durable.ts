@@ -947,6 +947,17 @@ export class TaskRunner {
     return `${summary?.hostname ?? shortId(to)} runs an older meddle`;
   }
 
+  /**
+   * Why node `to` must not be sent a new task with a permission mode (its summary does not say it takes one, as an
+   * older meddle's does not, and it would drop it), or null: what a creation's placement and a creation on another
+   * node check.
+   */
+  noPermissionModeOn(to: string): string | null {
+    const summary = this.#pool?.store.row(to)?.summary ?? null;
+    if (summary?.createPermissionMode === true) return null;
+    return `${summary?.hostname ?? shortId(to)} runs an older meddle`;
+  }
+
   /** Creates the task's next `meddle.turn`; the caller has reserved it in `#pending`. */
   async #createTurn(input: TurnInput): Promise<void> {
     const root = await this.#harness.root(BACKGROUND_CONTEXT);

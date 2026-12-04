@@ -449,7 +449,7 @@ bun run src/cli.ts train [<project>] [--follow]   # shows a project's train: its
 bun run src/cli.ts train pause|resume [<project>]   # holds the train, or lets it carry on
 ```
 
-`task new [<prompt>] [--title <t>] [--project <id|name> [--rev <rev>] [--edit]]... [--node <id|prefix> | --here]` creates a task, placed as
+`task new [<prompt>] [--title <t>] [--model <m>] [--effort <e>] [--permission-mode <mode>] [--file <path>]... [--project <id|name> [--rev <rev>] [--edit]]... [--node <id|prefix> | --here]` creates a task, placed as
 [Where a new task runs](#where-a-new-task-runs) says. Given a prompt (the words that are not options), it sends it as
 the task's first turn, which starts on the node chosen, and prints `task <id> on <short id>` once the turn has
 started, not when it ends (follow it with `task watch` or in the dashboard); without one the
@@ -460,7 +460,15 @@ line replace the name. A task renamed before that answer keeps the name it was g
 none the task has no project (in a checkout of this node, it is the checkout's project). `--rev <rev>` and `--edit` apply to the `--project` before them and say where that
 project starts (see [Where a task starts](#where-a-task-starts)); either one before any `--project` is a usage error
 (except in a checkout of this node with no `--project` at all, where they apply to the checkout's project),
-and so is `--edit` without `--rev` (`meddle: --edit needs --rev`).
+and so is `--edit` without `--rev` (`meddle: --edit needs --rev`). `--model <m>` (an alias such as `opus` or `sonnet`,
+or a model id) and `--effort <e>` (`low`, `medium`, `high`, `xhigh` or `max`) set the model and effort of the task's
+turns, as the dashboard's pickers do; without them its turns take the pool's `defaults.model` and `defaults.effort`.
+`--permission-mode <mode>` (`default`, `acceptEdits`, `bypassPermissions`, `plan`, `dontAsk` or `auto`) is the mode its
+turns start in, the first one included. `--file <path>`, once per file, attaches files (at most 64 MB each) to the
+first prompt, as the dashboard's composer does: the command uploads them to this node first, and the node the task
+runs on fetches them from there; with files and no prompt, the first turn gets the files alone. Placement sends a task
+with files or a permission mode only to a node whose meddle takes them, and `--node` naming one that does not is
+refused.
 
 A message to a busy task is never refused, as in a terminal agent. While a turn runs it goes into that turn, and
 Claude Code takes it at its next step (between tool calls) without cutting the turn short, or, if the turn is

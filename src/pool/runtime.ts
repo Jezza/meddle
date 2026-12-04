@@ -142,6 +142,7 @@ export async function startPool(cfg: NodeConfig, db: Database, summary: PoolSumm
     mergeStarts: true,
     acceptContinue: true,
     acceptThen: true,
+    createPermissionMode: true,
     links: linksNow(),
   });
   let key: PoolKey | null;

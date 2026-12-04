@@ -10,7 +10,7 @@ import { PoolObject } from "../src/state/contracts";
 import { openDb } from "../src/store/db";
 import { pauseTrain } from "../src/train/train";
 import { updateFiles, writePending } from "../src/update/files";
-import { getTask, listTasks } from "../src/store/records";
+import { getTask, getTaskSettings, listTasks } from "../src/store/records";
 import { markToken, tokenId } from "../src/token";
 import { initColocated, jj } from "../src/jj";
 import { childEnv, closedPort, createTask, meddle, replay, repoRoot, startServe } from "./helpers";
@@ -309,9 +309,95 @@ test("task new --here creates the task on this node and says so; an unknown --no
 
 test("the usage text lists task new's prompt, title, projects with their starts and node choice, and task list", async () => {
   const out = await meddle([], { MEDDLE_PORT: String(await closedPort()) });
-  expect(out.stderr).toContain("meddle task new [<prompt>] [--title <t>] [--project <id|name> [--rev <rev>] [--edit]]... [--node <id|prefix> | --here]");
+  expect(out.stderr).toContain("meddle task new [<prompt>] [--title <t>] [--model <m>] [--effort <e>] [--permission-mode <mode>] [--file <path>]... [--project <id|name> [--rev <rev>] [--edit]]... [--node <id|prefix> | --here]");
   expect(out.stderr).toContain("meddle task list");
   expect(out.stderr).not.toContain("spawn");
+});
+
+test("task new --model and --effort set the task's turns' model and effort, here and on another node", async () => {
+  const { A, B, close } = await twoPoolNodes();
+  const dashboard = await startDashboard({ ...A.cfg, port: 0 }, A.host, A.pool);
+  try {
+    await peerReady(A, B);
+    const port = new URL(dashboard.url).port;
+    const run = (args: string[]) => meddle(["task", "new", "--title", "t", ...args], { HOME: A.home, MEDDLE_PORT: port });
+    const here = await run(["--model", "sonnet", "--effort", "high", "--here"]);
+    expect(here.stderr).toBe("");
+    expect(here.code).toBe(0);
+    const hereId = /^task (\S+) on/.exec(here.stdout)![1]!;
+    expect(getTaskSettings(A.db, hereId)).toMatchObject({ model: "sonnet", effort: "high" });
+
+    const there = await run(["--node", B.id, "--effort", "max"]);
+    expect(there.stderr).toBe("");
+    expect(there.code).toBe(0);
+    const thereId = /^task (\S+) on/.exec(there.stdout)![1]!;
+    expect(getTaskSettings(B.db, thereId)).toEqual({ effort: "max" });
+
+    // Neither: the pool's defaults, nothing chosen.
+    const neither = await run(["--here"]);
+    expect(getTaskSettings(A.db, /^task (\S+) on/.exec(neither.stdout)![1]!)).toEqual({});
+  } finally {
+    await dashboard.stop();
+    await close();
+  }
+}, 60_000);
+
+test("task new --file uploads each file and sends it with the first prompt; --permission-mode is the first turn's mode", async () => {
+  const { listEvents } = await import("../src/store/events");
+  const { A, close } = await twoPoolNodes();
+  const dashboard = await startDashboard({ ...A.cfg, port: 0 }, A.host, A.pool, A.runner.blobs);
+  try {
+    const port = new URL(dashboard.url).port;
+    const run = (args: string[]) => meddle(["task", "new", "--title", "t", "--here", ...args], { HOME: A.home, MEDDLE_PORT: port });
+    const modes = new Map<string, string | undefined>();
+    A.hooks.engineInput = (id, input) => { if (!modes.has(id)) modes.set(id, input.permissionMode); };
+    await writeFile(`${A.home}/notes.txt`, "hello\n");
+    await writeFile(`${A.home}/blob`, "x");
+    const out = await run(["look", "--file", `${A.home}/notes.txt`, "--file", `${A.home}/blob`, "--permission-mode", "plan"]);
+    expect(out.stderr).toBe("");
+    expect(out.code).toBe(0);
+    const id = /^task (\S+) on/.exec(out.stdout)![1]!;
+    const users = () => listEvents(A.db, id).map((e) => e.message as any).filter((m) => m.type === "user");
+    await eventually(() => users().length > 0, () => "the first prompt in the log");
+    const [first] = users();
+    expect(first.message.content).toBe("look");
+    expect(first.attachments).toEqual([
+      { hash: expect.any(String), name: "notes.txt", type: "text/plain", size: 6 },
+      { hash: expect.any(String), name: "blob", type: "application/octet-stream", size: 1 },
+    ]);
+    for (const a of first.attachments) expect(await A.runner.blobs.store.has(a.hash)).toBe(true);
+    expect(modes.get(id)).toBe("plan");
+    expect(getTaskSettings(A.db, id).permissionMode).toBe("plan");
+
+    // A path that is no file: refused before anything is made.
+    const before = listTasks(A.db).length;
+    const missing = await run(["look", "--file", `${A.home}/nope`]);
+    expect(missing.code).toBe(1);
+    expect(missing.stderr).toContain(`no such file: ${A.home}/nope`);
+    expect(listTasks(A.db)).toHaveLength(before);
+  } finally {
+    await dashboard.stop();
+    await close();
+  }
+}, 60_000);
+
+test("task new: --model, --effort and --permission-mode take a value once each, --file one each time; --effort is a level, --permission-mode a mode", async () => {
+  const env = { MEDDLE_PORT: String(await closedPort()) };
+  const run = (args: string[]) => meddle(["task", "new", "hi", ...args], env);
+  for (const args of [
+    ["--model"], ["--model", ""], ["--model", "a", "--model", "b"], ["--effort"], ["--effort", "low", "--effort", "high"],
+    ["--permission-mode"], ["--permission-mode", "plan", "--permission-mode", "auto"], ["--file"],
+  ]) {
+    const out = await run(args);
+    expect(out.code).toBe(2);
+    expect(out.stderr).toContain("usage: meddle task new");
+  }
+  const bad = await run(["--effort", "huge"]);
+  expect(bad.code).toBe(2);
+  expect(bad.stderr).toBe("meddle: --effort must be one of low, medium, high, xhigh, max\n");
+  const badMode = await run(["--permission-mode", "yolo"]);
+  expect(badMode.code).toBe(2);
+  expect(badMode.stderr).toBe("meddle: --permission-mode must be one of default, acceptEdits, bypassPermissions, plan, dontAsk, auto\n");
 });
 
 test("task new: --rev and --edit belong to the --project before them; --edit needs --rev", async () => {

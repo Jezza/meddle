@@ -181,6 +181,8 @@ export const PermissionModeSchema = Type.Union([
   Type.Literal("dontAsk"),
   Type.Literal("auto"),
 ]);
+/** Every mode `PermissionModeSchema` takes, for a caller to check one against. */
+export const PERMISSION_MODES: readonly Type.Static<typeof PermissionModeSchema>[] = ["default", "acceptEdits", "bypassPermissions", "plan", "dontAsk", "auto"];
 
 const nodeState = {
   /** This node's id in the pool. */
@@ -244,6 +246,11 @@ const nodeMethods = {
       /** The model and effort the task's turns use, where the user chose them; else the pool's defaults. */
       model: Type.Optional(Type.String()),
       effort: Type.Optional(Type.String()),
+      /**
+       * The permission mode the task's turns start in, its first turn included, where the user chose one. Placed only
+       * on a node that takes one (`createPermissionMode`); `<node> runs an older meddle` for a `node` that does not.
+       */
+      permissionMode: Type.Optional(PermissionModeSchema),
     }),
     Type.Object({ manifest: TaskManifestSchema, nodeId: Type.String() }),
   ),
@@ -857,6 +864,8 @@ export const NodeSummarySchema = Type.Object({
    * would drop it.
    */
   acceptThen: Type.Optional(Type.Boolean()),
+  /** Whether the node takes a permission mode with a new task (`createTaskAt`'s `permissionMode`): an older one would drop it. */
+  createPermissionMode: Type.Optional(Type.Boolean()),
   /** Its link with each peer it is connected to, by node id. */
   links: Type.Optional(Type.Record(Type.String(), PeerLinkSchema)),
 });
@@ -1036,6 +1045,11 @@ export const PeerObject = remote("meddle.peer", {
             nameFromPrompt: Type.Optional(Type.Boolean()),
             model: Type.Optional(Type.String()),
             effort: Type.Optional(Type.String()),
+            /**
+             * Set before the first prompt is. A node older than this field drops it: the caller sends one only to a
+             * node that says it takes one (`createPermissionMode`).
+             */
+            permissionMode: Type.Optional(PermissionModeSchema),
             /**
              * Makes it a merge task of the merge train (`TaskManifest.merge`). A node older than this field drops it:
              * the train sends a merge task only to a node that starts tasks on merges (`mergeStarts`), which has it.

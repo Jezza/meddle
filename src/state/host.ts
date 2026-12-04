@@ -4,7 +4,7 @@ import { hostname } from "node:os";
 import Type from "typebox";
 import type { Database } from "bun:sqlite";
 import { ChordError, createHost, forbidden, type Ctx, type Host, type Subscribable } from "@earendil-works/chord";
-import type { PermissionResult, SDKMessage } from "@anthropic-ai/claude-agent-sdk";
+import type { PermissionMode, PermissionResult, SDKMessage } from "@anthropic-ai/claude-agent-sdk";
 import type { Attachment, Prompt } from "../blobs/attachment";
 import type { NodeConfig } from "../config";
 import type { PendingApproval } from "../engine/approvals";
@@ -158,7 +158,7 @@ export type PeerObjectDeps = {
    */
   runner: Pick<
     TaskRunner,
-    | "receiveTask" | "activateTask" | "abandonTask" | "create" | "prompt" | "nameFromPrompt" | "setModel" | "setEffort" | "trainTurn"
+    | "receiveTask" | "activateTask" | "abandonTask" | "create" | "prompt" | "nameFromPrompt" | "setModel" | "setEffort" | "setPermissionMode" | "trainTurn"
     | "trainStatus" | "abandonLeftovers" | "unqueue" | "discardMergeTask" | "listLive" | "message"
   >;
 };
@@ -250,11 +250,12 @@ export function servePeer(host: Host, deps: PeerObjectDeps): void {
         return deps.runner.message(to, sender, text);
       },
       // Refused like a local create (no task root, no usable token, …) before any prompt is taken.
-      createTaskAt: async ({ title, taskId, starts, prompt, attachments = [], nameFromPrompt, model, effort, merge }) => {
+      createTaskAt: async ({ title, taskId, starts, prompt, attachments = [], nameFromPrompt, model, effort, permissionMode, merge }) => {
         if (!deps.isMember(from)) throw forbidden("members only");
         const manifest = await deps.runner.create({ title, taskId, starts, ...(merge === undefined ? {} : { merge }) });
         if (model !== undefined) await deps.runner.setModel(manifest.id, model);
         if (effort !== undefined) await deps.runner.setEffort(manifest.id, effort);
+        if (permissionMode !== undefined) await deps.runner.setPermissionMode(manifest.id, permissionMode);
         const first = firstPrompt(prompt, attachments);
         if (first !== null && nameFromPrompt === true) void deps.runner.nameFromPrompt(manifest.id, title, first);
         if (first !== null) await deps.runner.prompt(manifest.id, first.text, first.attachments);
@@ -559,17 +560,19 @@ export function createNodeHost(deps: NodeHostDeps): Host {
       notifications,
       efforts,
       chosenModels,
-      createTask: async ({ title: given, projects, prompt, attachments = [], node, model, effort }, ctx) => {
+      createTask: async ({ title: given, projects, prompt, attachments = [], node, model, effort, permissionMode }, ctx) => {
         // Named here, before it goes anywhere, so that a peer of any version gets a title. Untitled, it starts with a
         // made-up name, not waiting on Haiku: the node it is on names it from its prompt afterwards.
         const title = initialTitle(given);
         const nameFromPrompt = title !== given;
         const selfId = pool.identity.id;
         const withFiles = attachments.length > 0;
-        const target = node === "here" ? selfId : node ?? await placeTask(projects.map((p) => p.id), withFiles);
+        const withMode = permissionMode !== undefined;
+        const target = node === "here" ? selfId : node ?? await placeTask(projects.map((p) => p.id), withFiles, withMode);
         if (target !== selfId && !pool.store.isMember(target)) throw new Error(`no such node: ${target}`);
         // An older meddle would drop them: refused before anything is written.
-        const refusal = withFiles && target !== selfId ? runner.noAttachmentsOn(target) : null;
+        const refusal = target === selfId ? null
+          : (withFiles ? runner.noAttachmentsOn(target) : null) ?? (withMode ? runner.noPermissionModeOn(target) : null);
         if (refusal !== null) throw new Error(refusal);
         // This node writes each start's line row now, before the task exists: a creation that certainly failed releases
         // them; one the target may have made all the same (its answer was lost) keeps them while the target holds the
@@ -590,6 +593,7 @@ export function createNodeHost(deps: NodeHostDeps): Host {
             manifest = await runner.create({ title, taskId, starts });
             if (model !== undefined) await runner.setModel(taskId, model);
             if (effort !== undefined) await runner.setEffort(taskId, effort);
+            if (permissionMode !== undefined) await runner.setPermissionMode(taskId, permissionMode);
           } catch (err) {
             // A task made all the same (a failure after it) keeps its lines.
             if (getTask(db, taskId) !== null) throw err;
@@ -609,6 +613,7 @@ export function createNodeHost(deps: NodeHostDeps): Host {
             ...(withFiles ? { attachments } : {}),
             ...(model === undefined ? {} : { model }),
             ...(effort === undefined ? {} : { effort }),
+            ...(permissionMode === undefined ? {} : { permissionMode }),
           });
           return { manifest, nodeId: target };
         } catch (err) {
@@ -1243,7 +1248,7 @@ export function createNodeHost(deps: NodeHostDeps): Host {
     target: string,
     input: {
       title: string; taskId: string; starts: Start[]; prompt: string | null; attachments?: Attachment[];
-      nameFromPrompt: boolean; model?: string; effort?: string;
+      nameFromPrompt: boolean; model?: string; effort?: string; permissionMode?: PermissionMode;
     },
   ): Promise<TaskManifest> {
     // A node older than `Start.parents` would start on the first parent alone: refused before anything is sent.
@@ -1283,10 +1288,12 @@ export function createNodeHost(deps: NodeHostDeps): Host {
 
   /**
    * The node `place` picks for a new task of `projectIds`, from the roster and this node's live numbers; `withFiles`
-   * (its first prompt has attachments), only a node that takes them.
+   * (its first prompt has attachments), only a node that takes them; `withMode` (it has a permission mode), only a node
+   * that takes one.
    */
-  async function placeTask(projectIds: string[], withFiles: boolean): Promise<string> {
-    return runner.chooseNode(projectIds, withFiles ? (id) => runner.noAttachmentsOn(id) === null : undefined);
+  async function placeTask(projectIds: string[], withFiles: boolean, withMode: boolean): Promise<string> {
+    return runner.chooseNode(projectIds, (id) =>
+      (!withFiles || runner.noAttachmentsOn(id) === null) && (!withMode || runner.noPermissionModeOn(id) === null));
   }
 
   function projectIdsNow(): string[] {

@@ -308,7 +308,7 @@ const GROUPS: Group[] = [
     commands: [
       {
         name: "task new",
-        usage: ["task new [<prompt>] [--title <t>] [--project <id|name> [--rev <rev>] [--edit]]... [--node <id|prefix> | --here]"],
+        usage: ["task new [<prompt>] [--title <t>] [--model <m>] [--effort <e>] [--permission-mode <mode>] [--file <path>]... [--project <id|name> [--rev <rev>] [--edit]]... [--node <id|prefix> | --here]"],
         summary: "Create a task and, given a prompt, start its first turn; without one it waits idle for one.",
         details:
           "--project takes one project (an id, or a name one project of the pool has) and can be given again, the first " +
@@ -339,6 +339,13 @@ const GROUPS: Group[] = [
           "a noun at once, and with a prompt Claude Haiku then names it from the prompt (the first 60 characters of " +
           "the prompt's first line when it cannot), unless it was renamed by then. With a prompt it returns once the " +
           "turn has started, not when it ends: follow it with `task watch` or in the dashboard. " +
+          "--model (an alias such as opus or sonnet, or a model id) and --effort (low, medium, high, xhigh or max) " +
+          "set the model and effort of the task's turns; without them its turns take the pool's defaults.model and " +
+          "defaults.effort (see `config set`). --permission-mode (default, acceptEdits, bypassPermissions, plan, " +
+          "dontAsk or auto) is the mode its turns start in, the first included. All three can be changed later in the " +
+          "dashboard. --file <path> attaches a file to the first prompt, once per file (at most 64 MB each; with " +
+          "files and no prompt, the first turn gets the files alone). Without --node or --here, a task with files or " +
+          "a permission mode goes only to a node whose meddle takes them; with --node, one that does not is refused. " +
           "Prints `task <id> on <short id>`.",
       },
       {

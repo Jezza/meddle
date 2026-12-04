@@ -153,7 +153,7 @@ test("help is coloured on a terminal or with FORCE_COLOR, plain otherwise or wit
 });
 
 test("task new documents each project's start, and neither the help nor the README mentions trunk", async () => {
-  const usage = "task new [<prompt>] [--title <t>] [--project <id|name> [--rev <rev>] [--edit]]... [--node <id|prefix> | --here]";
+  const usage = "task new [<prompt>] [--title <t>] [--model <m>] [--effort <e>] [--permission-mode <mode>] [--file <path>]... [--project <id|name> [--rev <rev>] [--edit]]... [--node <id|prefix> | --here]";
   const asked = await meddle(["help", "task", "new"], await env());
   expect(asked.code).toBe(0);
   expect(asked.stdout).toStartWith(`usage: meddle ${usage}\n`);

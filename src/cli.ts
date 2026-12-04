@@ -1,11 +1,12 @@
 import { existsSync } from "node:fs";
 import { mkdir, stat, writeFile } from "node:fs/promises";
 import { homedir, hostname, userInfo } from "node:os";
-import { join, resolve } from "node:path";
+import { basename, join, resolve } from "node:path";
 import { Database } from "bun:sqlite";
 import { createHost, webSocketLink, type Host } from "@earendil-works/chord";
 import { createRegistry } from "@earendil-works/pi-durable";
 import { checkTaskRoot, ensureDataDirs, loadConfig, paths, type NodeConfig } from "./config";
+import { cleanName, MAX_BLOB_BYTES, type Attachment } from "./blobs/attachment";
 import { BlobStore } from "./blobs/store";
 import { startDashboard, type Dashboard } from "./dashboard/server";
 import { acceptDashboardStreams } from "./dashboard/tunnel";
@@ -29,13 +30,14 @@ import { poolProjects, projectLine, resolveProject, resolveRemovable } from "./p
 import { dedupe } from "./pool/report";
 import { startPool, type PoolRuntime } from "./pool/runtime";
 import { PoolStore, rosterName } from "./pool/store";
+import { EFFORT_LEVELS } from "./pool/settings";
 import { ensurePlugins, profileHooks, profileWord, seedProfile } from "./profile";
 import { allWaitingHeadRows, listHeadRows } from "./pool/heads";
 import { scopeLines } from "./scopes/lines";
 import { pluginRunner } from "./plugins";
 import { isTrainEvent, resultError, tokenFaultNotice, tokenFaultOf } from "./engine/session";
 import { answersFor, pendingQuestion, questionText } from "./question";
-import { PoolObject, ProfileObject, ProjectObject, RemovedProjectsObject } from "./state/contracts";
+import { PERMISSION_MODES, PoolObject, ProfileObject, ProjectObject, RemovedProjectsObject } from "./state/contracts";
 import { createNodeHost, NodeObject, SessionObject, TaskObject } from "./state/host";
 import { openDb } from "./store/db";
 import { attachCheckout, checkHelperOnPath, checkoutAt, colocate, fetchCheckout, makeCheckout, pushStart } from "./projects/checkouts";
@@ -85,7 +87,7 @@ const USAGE = `usage: meddle --version
        meddle project status <id|name>
        meddle project remove <id|name>
        meddle checkout <id|name> [<dir>]
-       meddle task new [<prompt>] [--title <t>] [--project <id|name> [--rev <rev>] [--edit]]... [--node <id|prefix> | --here]
+       meddle task new [<prompt>] [--title <t>] [--model <m>] [--effort <e>] [--permission-mode <mode>] [--file <path>]... [--project <id|name> [--rev <rev>] [--edit]]... [--node <id|prefix> | --here]
        meddle task list [--archived] [--json]
        meddle task prompt <id> <text> | meddle task answer <id> <answer>... | meddle task retry <id>
        meddle task move <id> <node> [--now] | meddle task move <id> --now | meddle task move <id> --cancel
@@ -960,18 +962,52 @@ type Where = { node: string } | "here" | "auto";
 type ProjectArg = { project: string; rev?: string; mode?: "edit" };
 
 /**
+ * The model, effort and permission mode a new task's turns use (`--model`, `--effort`, `--permission-mode`), each where
+ * given.
+ */
+type TurnArgs = { model?: string; effort?: string; permissionMode?: (typeof PERMISSION_MODES)[number] };
+
+/**
+ * Uploads each of `files` to this node's blob store (`PUT /blobs`, as the dashboard does) and answers them as a
+ * prompt's attachments, each named after its path's base name. Refused before anything is sent when a path is not a
+ * file or a file is over 64 MB.
+ */
+async function uploadFiles(files: string[]): Promise<Attachment[]> {
+  for (const path of files) {
+    const info = await stat(path).catch(() => null);
+    if (info === null || !info.isFile()) throw new Error(`no such file: ${path}`);
+    if (info.size > MAX_BLOB_BYTES) throw new Error(`${path}: file exceeds 64 MB`);
+  }
+  const attachments: Attachment[] = [];
+  for (const path of files) {
+    const file = Bun.file(path);
+    const res = await fetch(`http://127.0.0.1:${loadConfig().port}/blobs`, { method: "PUT", body: file });
+    if (!res.ok) throw new Error(`${path}: ${(await res.text()) || `upload failed (${res.status})`}`);
+    const { hash, size } = (await res.json()) as { hash: string; size: number };
+    // Bun says `text/plain;charset=utf-8` where a browser says `text/plain`.
+    const type = file.type.split(";")[0]!.trim() || "application/octet-stream";
+    attachments.push({ hash, name: cleanName(basename(path)), type, size });
+  }
+  return attachments;
+}
+
+/**
  * Creates a task of the projects `projects` names (each an id or a name one project of the pool has, see
  * `resolveProject`, with the revision it starts at; none for a task without a project) on the node `where` names,
- * with `prompt` as its first turn when given. Prints `task <id> on <node>`. Run in a checkout of a project on this
+ * with `prompt` and the files at `files` (uploaded first, `uploadFiles`) as its first turn when given. Prints `task <id> on <node>`. Run in a checkout of a project on this
  * node, `projects` empty means that project, started as `loose` says (the `--rev`/`--edit` given before any
  * `--project`), and its start is the checkout's (`pushStart`: its revision, else the fork
  * point of its `@`, checked there and pushed to this node); the checkout fetches the task's line once the task exists.
+ * `turns` is the model, effort and permission mode its turns use, each where given (else the pool's defaults).
  */
 function createTask(
-  title: string | undefined, projects: ProjectArg[], where: Where, prompt: string | null, loose: Omit<ProjectArg, "project"> | null = null,
+  title: string | undefined, projects: ProjectArg[], where: Where, prompt: string | null, files: string[], turns: TurnArgs,
+  loose: Omit<ProjectArg, "project"> | null = null,
 ): Promise<number> {
   return withNode(async (client) => {
     const cfg = loadConfig();
+    // Before a checkout's start is pushed and made read-only: a file that cannot be sent leaves nothing changed.
+    const attachments = await uploadFiles(files);
     let node: string | null = where === "here" ? "here" : null;
     let chosen: Array<{ id: string; rev?: string; mode?: "edit"; checkout?: string }> = [];
     let checkout: string | null = null;
@@ -1006,7 +1042,7 @@ function createTask(
     }
     const ref = await client.get(NodeObject, {});
     try {
-      const { manifest, nodeId } = await ref.createTask({ ...(title === undefined ? {} : { title }), projects: chosen, node, prompt });
+      const { manifest, nodeId } = await ref.createTask({ ...(title === undefined ? {} : { title }), projects: chosen, node, prompt, ...(attachments.length === 0 ? {} : { attachments }), ...turns });
       // The task's line, held by this node now: the revision is read-only in the checkout before this returns.
       if (checkout !== null) await fetchCheckout(cfg, checkout);
       const pool = await poolView(client);
@@ -1952,15 +1988,18 @@ function taskAcceptArgs(
 /**
  * `[<prompt>]` (the words that are not options, joined by spaces; none for a task that waits for one), `--title <t>`,
  * `--project <id|name>` (repeatable, one each), each optionally followed by its `--rev <rev>` and `--edit` (once each),
- * and at most one of `--node <id|prefix>` and `--here` (neither: `auto`). With no `--project` at all, `--rev` and
- * `--edit` are `loose`: the start of the checkout's project, when `task new` runs in a checkout (else a usage error,
- * which `createTask` cannot tell yet). Null for a usage error; `problem` for `--edit` without `--rev` after a
- * `--project`.
+ * `--model <m>`, `--effort <e>` and `--permission-mode <mode>` (once each), `--file <path>` (repeatable), and at most
+ * one of `--node <id|prefix>` and `--here` (neither: `auto`). With no `--project` at all, `--rev` and `--edit` are `loose`: the start of the checkout's project, when
+ * `task new` runs in a checkout (else a usage error, which `createTask` cannot tell yet). Null for a usage error;
+ * `problem` for `--edit` without `--rev` after a `--project`, an effort that is not a level and a mode that is not one.
  */
 function taskNewArgs(
   args: string[],
-): { prompt: string | null; title: string | undefined; projects: ProjectArg[]; loose: Omit<ProjectArg, "project"> | null; where: Where } | { problem: string } | null {
+): { prompt: string | null; title: string | undefined; projects: ProjectArg[]; loose: Omit<ProjectArg, "project"> | null; where: Where; turns: TurnArgs; files: string[] } | { problem: string } | null {
   let title: string | undefined;
+  const turns: TurnArgs = {};
+  let mode: string | undefined;
+  const files: string[] = [];
   const projects: ProjectArg[] = [];
   const loose: Omit<ProjectArg, "project"> = {};
   const words: string[] = [];
@@ -1969,6 +2008,10 @@ function taskNewArgs(
     const arg = args[i]!;
     const last = projects.at(-1);
     if (arg === "--title" && i + 1 < args.length && title === undefined) title = args[++i];
+    else if (arg === "--model" && i + 1 < args.length && turns.model === undefined) turns.model = args[++i]!;
+    else if (arg === "--effort" && i + 1 < args.length && turns.effort === undefined) turns.effort = args[++i]!;
+    else if (arg === "--permission-mode" && i + 1 < args.length && mode === undefined) mode = args[++i]!;
+    else if (arg === "--file" && i + 1 < args.length) files.push(args[++i]!);
     else if (arg === "--project" && i + 1 < args.length) projects.push({ project: args[++i]! });
     else if (arg === "--rev" && i + 1 < args.length && last !== undefined && last.rev === undefined) last.rev = args[++i]!;
     else if (arg === "--edit" && last !== undefined && last.mode === undefined) last.mode = "edit";
@@ -1981,12 +2024,19 @@ function taskNewArgs(
   }
   const prompt = words.join(" ").trim() === "" ? null : words.join(" ");
   if (title !== undefined && title.trim() === "") return null;
+  if (turns.model !== undefined && turns.model.trim() === "") return null;
+  if (turns.effort !== undefined && !EFFORT_LEVELS.includes(turns.effort)) return { problem: `--effort must be one of ${EFFORT_LEVELS.join(", ")}` };
+  if (mode !== undefined) {
+    const known = PERMISSION_MODES.find((m) => m === mode);
+    if (known === undefined) return { problem: `--permission-mode must be one of ${PERMISSION_MODES.join(", ")}` };
+    turns.permissionMode = known;
+  }
   const hasLoose = loose.rev !== undefined || loose.mode !== undefined;
   // Before a --project, they belong to no project.
   if (hasLoose && projects.length > 0) return null;
   if (projects.some((p) => p.mode === "edit" && p.rev === undefined)) return { problem: "--edit needs --rev" };
   // No title: the node names the task (`taskTitle`).
-  return { prompt, title, projects, loose: hasLoose ? loose : null, where };
+  return { prompt, title, projects, loose: hasLoose ? loose : null, where, turns, files };
 }
 
 /**
@@ -2072,7 +2122,7 @@ function route(args: string[]): (() => Promise<number>) | null {
     if (parsed !== null && "problem" in parsed) return async () => (console.error(`meddle: ${parsed.problem}`), 2);
     if (parsed === null) return null;
     const { loose } = parsed;
-    if (loose === null) return () => createTask(parsed.title, parsed.projects, parsed.where, parsed.prompt);
+    if (loose === null) return () => createTask(parsed.title, parsed.projects, parsed.where, parsed.prompt, parsed.files, parsed.turns);
     return async () => {
       // `--rev`/`--edit` with no `--project` name the checkout's project: outside a checkout, a usage error as ever.
       if ((await checkoutAt(loadConfig(), process.cwd())) === null) {
@@ -2083,7 +2133,7 @@ function route(args: string[]): (() => Promise<number>) | null {
         console.error("meddle: --edit needs --rev");
         return 2;
       }
-      return createTask(parsed.title, parsed.projects, parsed.where, parsed.prompt, loose);
+      return createTask(parsed.title, parsed.projects, parsed.where, parsed.prompt, parsed.files, parsed.turns, loose);
     };
   }
   if (command === "task" && sub === "list" && rest.every((a) => a === "--json" || a === "--archived") && new Set(rest).size === rest.length) {

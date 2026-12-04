@@ -5,7 +5,7 @@ import { createHost, memoryLinkPair, type Subscribable } from "@earendil-works/c
 import { NodeObject, PeerObject } from "../src/state/contracts";
 import { servePeer } from "../src/state/host";
 import { listEvents } from "../src/store/events";
-import { getTask, listTasks } from "../src/store/records";
+import { getTask, getTaskSettings, listTasks } from "../src/store/records";
 import { openDb } from "../src/store/db";
 import { listLineRows } from "../src/pool/rows";
 import type { NodeSummary } from "../src/pool/store";
@@ -171,6 +171,54 @@ test("a new task with attachments is not placed on a node that takes none, nor c
   }
 }, 60_000);
 
+test("a new task's permission mode is its first turn's, here and on a peer; not placed on, nor created on, a node that would drop it", async () => {
+  const { A, B, close } = await twoPoolNodes();
+  const linked = linkClient(A.host);
+  try {
+    await peerReady(A, B);
+    await peerReady(B, A);
+    await knowsProject(A, B, B.project.id);
+    const row = A.store.row(B.id)!;
+    const heard = (summary: Omit<NodeSummary, "createPermissionMode">) => A.store.seen(B.id, "9999-01-01T00:00:00.000Z", summary as NodeSummary, row.lastAddr);
+    const { createPermissionMode: _, ...older } = { ...row.summary!, hostname: "older-b" };
+    heard(older);
+    expect(A.runner.noPermissionModeOn(B.id)).toBe("older-b runs an older meddle");
+    // The mode each first turn's Claude Code is started with.
+    const modes = new Map<string, string | undefined>();
+    for (const n of [A, B]) n.hooks.engineInput = (id, input) => { if (!modes.has(id)) modes.set(id, input.permissionMode); };
+    const resulted = (node: GitPoolNode, id: string) => listEvents(node.db, id).some((e) => (e.message as any).type === "result");
+    const nodeA = await linked.client.get(NodeObject, {});
+    try {
+      // B, the project's home, is where placement would put it; it would drop the mode, so A takes the task.
+      const placed = await nodeA.createTask({ title: "t", projects: [{ id: B.project.id }], node: null, prompt: "look", permissionMode: "plan" });
+      expect(placed.nodeId).toBe(A.id);
+      await eventually(() => resulted(A, placed.manifest.id), () => "A's turn", 20_000);
+      expect(modes.get(placed.manifest.id)).toBe("plan");
+      expect(getTaskSettings(A.db, placed.manifest.id).permissionMode).toBe("plan");
+
+      // Named, it is refused before anything is written.
+      const rows = listLineRows(A.db, B.project.id).length;
+      await expect(nodeA.createTask({ title: "n", projects: [{ id: B.project.id }], node: B.id, prompt: "look", permissionMode: "plan" }))
+        .rejects.toThrow("older-b runs an older meddle");
+      expect(listLineRows(A.db, B.project.id)).toHaveLength(rows);
+      expect(listTasks(B.db)).toEqual([]);
+
+      // B saying it takes one, the task goes to B, whose first turn starts in it.
+      heard(row.summary!);
+      const there = await nodeA.createTask({ title: "u", projects: [{ id: B.project.id }], node: null, prompt: "look", permissionMode: "acceptEdits" });
+      expect(there.nodeId).toBe(B.id);
+      await eventually(() => resulted(B, there.manifest.id), () => "B's turn", 20_000);
+      expect(modes.get(there.manifest.id)).toBe("acceptEdits");
+      expect(getTaskSettings(B.db, there.manifest.id).permissionMode).toBe("acceptEdits");
+    } finally {
+      nodeA.release();
+    }
+  } finally {
+    await linked.close();
+    await close();
+  }
+}, 60_000);
+
 test("PeerObject.createTaskAt (and the train's calls) refuses a peer that is not a member, before creating anything", async () => {
   const db = openDb(":memory:");
   const created: unknown[] = [];
@@ -193,6 +241,7 @@ test("PeerObject.createTaskAt (and the train's calls) refuses a peer that is not
       nameFromPrompt: async () => {},
       setModel: async () => {},
       setEffort: async () => {},
+      setPermissionMode: async () => {},
       trainTurn: async () => { created.push("trainTurn"); return { kind: "done" as const }; },
       trainStatus: async () => { created.push("trainStatus"); return []; },
       abandonLeftovers: async () => { created.push("abandonLeftovers"); },

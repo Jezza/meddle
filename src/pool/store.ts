@@ -20,37 +20,38 @@ export type PeerLink = { relay: boolean; rttMs: number | null; behindSince: stri
  * `limit`: how many may run at once (0 is no limit); `projects`: every project it holds; `attachments`: whether it takes
  * prompts with attachments; `mergeStarts`: whether it starts a task on a merge of several commits (`Start.parents`);
  * `acceptContinue`: whether it takes Accept & continue; `acceptThen`: whether it takes a prompt for after the work
- * lands with it (`accept`'s `then`); `links`: its link with each peer it is connected to, by node id. A node of an
- * older meddle reports none of the eight: they read as 0, 0, [], false, false, false, false and {}
+ * lands with it (`accept`'s `then`); `createPermissionMode`: whether it takes a permission mode with a new task
+ * (`createTaskAt`'s `permissionMode`); `links`: its link with each peer it is connected to, by node id. A node of an
+ * older meddle reports none of the nine: they read as 0, 0, [], false, false, false, false, false and {}
  * (`withSummaryDefaults`).
  */
 export type NodeSummary = {
   hostname: string; version: string; claudeCodeVersion: string; hostsTasks: boolean; taskCount: number;
   running: number; limit: number; projects: NodeProject[]; attachments: boolean; mergeStarts: boolean; acceptContinue: boolean;
-  acceptThen: boolean; links: Record<string, PeerLink>;
+  acceptThen: boolean; createPermissionMode: boolean; links: Record<string, PeerLink>;
 };
 
 /**
  * A summary as a peer may send it: an older meddle's has no `running`, `limit`, `projects`, `attachments`,
- * `mergeStarts`, `acceptContinue`, `acceptThen` or `links`.
+ * `mergeStarts`, `acceptContinue`, `acceptThen`, `createPermissionMode` or `links`.
  */
 export type WireSummary = Omit<
   NodeSummary,
-  "running" | "limit" | "projects" | "attachments" | "mergeStarts" | "acceptContinue" | "acceptThen" | "links"
+  "running" | "limit" | "projects" | "attachments" | "mergeStarts" | "acceptContinue" | "acceptThen" | "createPermissionMode" | "links"
 > & {
   running?: number; limit?: number; projects?: NodeProject[]; attachments?: boolean; mergeStarts?: boolean; acceptContinue?: boolean;
-  acceptThen?: boolean; links?: Record<string, PeerLink>;
+  acceptThen?: boolean; createPermissionMode?: boolean; links?: Record<string, PeerLink>;
 };
 
 /**
  * A summary with what an older peer left out filled in: nothing running, no limit, no projects, no attachments, no
- * merge starts, no Accept & continue, no prompt for after landing, no links.
+ * merge starts, no Accept & continue, no prompt for after landing, no permission mode with a new task, no links.
  */
 export function withSummaryDefaults(s: WireSummary): NodeSummary {
   return {
     ...s, running: s.running ?? 0, limit: s.limit ?? 0, projects: s.projects ?? [], attachments: s.attachments ?? false,
     mergeStarts: s.mergeStarts ?? false, acceptContinue: s.acceptContinue ?? false, acceptThen: s.acceptThen ?? false,
-    links: s.links ?? {},
+    createPermissionMode: s.createPermissionMode ?? false, links: s.links ?? {},
   };
 }
 
