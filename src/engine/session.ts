@@ -11,6 +11,8 @@ import {
 } from "@anthropic-ai/claude-agent-sdk";
 import type { Attachment, PeerFrom, PeerPrompt, Prompt } from "../blobs/attachment";
 import type { UserContent } from "../blobs/content";
+import { type Missed, storeSent } from "../blobs/sent";
+import type { BlobStore } from "../blobs/store";
 import { appendEvent } from "../store/events";
 import type { TrainTurnKind } from "../train/tools";
 import type { Approvals } from "./approvals";
@@ -52,6 +54,11 @@ export type MeddleEvent =
   | { type: "meddle"; subtype: "peer_message"; from: PeerFrom; text: string; uuid: string }
   /** What Claude Code said of a message written to its socket (held, dropped, …), by the uuid it was written with. */
   | { type: "meddle"; subtype: "peer_receipt"; uuid: string; status: string; reason?: string }
+  /**
+   * The agent sent you files (Claude Code's `SendUserFile` call `toolUseId`): `files` as kept in the node's blob store,
+   * `missed` those it named that were not sent, and why.
+   */
+  | { type: "meddle"; subtype: "sent_files"; toolUseId: string; files: Attachment[]; missed: Missed[] }
   | { type: "meddle"; subtype: "turn_aborted"; at: string }
   | { type: "meddle"; subtype: "turn_failed"; at: string; error: string }
   | { type: "meddle"; subtype: "permission_denied_hook"; input: PermissionDeniedHookInput }
@@ -201,6 +208,8 @@ export type RunTurnArgs = {
   origin?: SDKMessageOrigin;
   db: Database;
   approvals: Approvals;
+  /** Where the files the agent sends you are kept (`sent_files`); without it, the agent has no `SendUserFile`. */
+  blobs?: BlobStore;
   queue?: InputQueue;
   signal?: AbortSignal;
   /** Called after each appended event, meddle's own included, in seq order. */
@@ -271,9 +280,19 @@ export function runTurn(args: RunTurnArgs): {
     record({ type: "meddle", subtype: "permission_denied_hook", input: hookInput });
   };
 
+  const blobs = args.blobs;
+  const onSendFiles = blobs === undefined ? undefined : async (toolUseId: string, paths: string[]): Promise<Missed[]> => {
+    const { files, missed } = await storeSent(blobs, paths);
+    record({ type: "meddle", subtype: "sent_files", toolUseId, files, missed });
+    return missed;
+  };
+
   let q: Query;
   try {
-    q = query({ prompt: queue, options: buildOptions({ ...input, prompt: queue, canUseTool, onPermissionDenied }) });
+    q = query({
+      prompt: queue,
+      options: buildOptions({ ...input, prompt: queue, canUseTool, onPermissionDenied, ...(onSendFiles === undefined ? {} : { onSendFiles }) }),
+    });
   } catch (err) {
     queue.end();
     inbox.end();

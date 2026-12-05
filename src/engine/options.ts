@@ -10,8 +10,10 @@ import type {
 } from "@anthropic-ai/claude-agent-sdk";
 import { delimiter, resolve } from "node:path";
 import type { NodeConfig } from "../config";
+import type { Missed } from "../blobs/sent";
 import { paths } from "../paths";
 import { messagingHooks, type Messaging } from "./messaging-hooks";
+import { sendFilesHook } from "./send-files-hook";
 import { composeEnv, composeSettings, type Context } from "../projects/context";
 import type { TaskManifest } from "../tasks/manifest";
 import { cwdFor } from "../tasks/provision";
@@ -48,6 +50,12 @@ export type EngineInput = {
    * `PostToolUse` hook): the task's lines are written from its workspaces soon after. Without it, no such hook.
    */
   onFilesChanged?: () => void;
+  /**
+   * Takes the files the agent sends you (Claude Code's `SendUserFile`, by their absolute paths) and says which were
+   * not sent. With it, Claude Code offers the tool and leaves the files to meddle (`CLAUDE_CODE_ATTACHMENTS_BY_PATH`),
+   * and a `PostToolUse` hook hands each call's files here; without it, the tool is not there.
+   */
+  onSendFiles?: (toolUseId: string, paths: string[]) => Promise<Missed[]>;
   /** Meddle's messaging between tasks (`messagingHooks`): `SendMessage` to a task and `ListAgents` go through it. */
   messaging?: Messaging;
   /**
@@ -100,6 +108,8 @@ export function buildEnv(i: EngineInput): Record<string, string> {
     ENABLE_CLAUDEAI_MCP_SERVERS: "false",
     ...composeEnv(i.contexts),
     ...i.extraEnv,
+    // Claude Code offers `SendUserFile` and uploads nothing: meddle keeps what is sent (`onSendFiles`).
+    ...(i.onSendFiles !== undefined ? { CLAUDE_CODE_ATTACHMENTS_BY_PATH: "1" } : {}),
   };
 }
 
@@ -120,6 +130,7 @@ export function buildOptions(i: EngineInput): Options {
       }],
     }]),
     ...(messaging?.PostToolUse ?? []),
+    ...(i.onSendFiles === undefined ? [] : [sendFilesHook(i.onSendFiles)]),
   ];
   const options: Options = {
     cwd,

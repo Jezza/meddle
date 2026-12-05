@@ -283,7 +283,8 @@ Ctrl+Enter sends it now instead, as in Claude Code ([README](../README.md#projec
 pick them with the paperclip. Images up to 5 MiB once base64, 10 MiB of them a prompt, go into the message; every file
 also lands at `<task>/.meddle/attachments/<hash>/<name>` for Claude to open. Files are kept by SHA-256 at
 `<data>/blobs/<hash>`, at most 64 MB each, never deleted, and a node fetches one it lacks from the pool
-([Attachments](../README.md#attachments)).
+([Attachments](../README.md#attachments)). Claude can send you files the same way (`SendUserFile`): they show in the
+thread under its message.
 
 **Watching.** Any node's dashboard shows the whole pool: a sidebar of projects and their tasks (each with its state,
 what waits on you, how many of its subagents are running and the node it runs on), the nodes with their load at its

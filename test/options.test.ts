@@ -107,3 +107,27 @@ test("meddle's own MCP servers join the contexts' (winning a name they share), a
   const only: any = buildOptions({ ...common, contexts: [], extraMcpServers: { meddle } });
   expect(only.mcpServers).toEqual({ meddle });
 });
+test("with onSendFiles, Claude Code offers SendUserFile and leaves its files to meddle: a hook hands them over and tells the agent what was not sent", async () => {
+  const cfg = loadConfig({ HOME: "/h", MEDDLE_DATA_DIR: "/d", MEDDLE_TASK_ROOT: "/t" });
+  const manifest = { id: "abc", title: "t", sessionId: "11111111-1111-4111-8111-111111111111", primaryProjectId: null, createdAt: "", projects: [] };
+  const common = { cfg, manifest, contexts: [], projectSettings: [], token: "tok", prompt: (async function*(){})(), canUseTool: async () => ({ behavior: "deny" as const, message: "x" }), onPermissionDenied: () => {}, sessionStore: {} as any, resume: false };
+  const without: any = buildOptions(common);
+  expect(without.env.CLAUDE_CODE_ATTACHMENTS_BY_PATH).toBeUndefined();
+  expect(without.hooks.PostToolUse).toBeUndefined();
+  const calls: Array<[string, string[]]> = [];
+  let missed = [{ name: "big.bin", why: "exceeds 64 MB" }];
+  const o: any = buildOptions({ ...common, onSendFiles: async (id, paths) => { calls.push([id, paths]); return missed; } });
+  expect(o.env.CLAUDE_CODE_ATTACHMENTS_BY_PATH).toBe("1");
+  expect(o.hooks.PostToolUse.map((h: any) => h.matcher)).toEqual(["SendUserFile"]);
+  const hook = o.hooks.PostToolUse[0].hooks[0];
+  const signal = new AbortController().signal;
+  const input = { hook_event_name: "PostToolUse", tool_name: "SendUserFile", tool_use_id: "toolu_s", cwd: "/w", tool_input: { files: ["a.png", "/x/big.bin"] } };
+  expect(await hook(input, "toolu_s", { signal })).toEqual({
+    continue: true, hookSpecificOutput: { hookEventName: "PostToolUse", additionalContext: "Not sent: big.bin (exceeds 64 MB)." },
+  });
+  expect(calls).toEqual([["toolu_s", ["/w/a.png", "/x/big.bin"]]]);
+  missed = [];
+  expect(await hook(input, "toolu_s", { signal })).toEqual({ continue: true });
+  expect(await hook({ ...input, tool_input: { files: [] } }, "toolu_s", { signal })).toEqual({ continue: true });
+  expect(calls).toHaveLength(2);
+});

@@ -38,6 +38,11 @@ export type ThreadItem =
     /** On a `SendMessage` call to a task: its id; `failed` once its result says it was not sent. */
     messageTo?: string;
     failed?: boolean;
+    /**
+     * On a `SendUserFile` call: the files it sent you as meddle keeps them, and those it named that were not sent
+     * (`sent_files`). Shown as Claude's message, never folded into a run of calls.
+     */
+    sent?: { files: Attachment[]; missed: Array<{ name: string; why: string }> };
   }
   | { kind: "question"; toolUseId: string; questions: unknown }
   | { kind: "denied"; toolName: string; reason?: string; reasonType?: string }
@@ -185,9 +190,12 @@ export function buildThread(events: Array<{ seq: number; message: unknown; at?: 
       }
     }
     if (texts.length === 0) return;
-    // The session sends a skill's text as though you had, marked synthetic.
+    // The session sends a skill's text as though you had, marked synthetic. Anything else it marks so is Claude Code's
+    // own word to Claude (an image's size note after a Read, a reminder, a subagent's hand-back its row already shows):
+    // never yours, so only Raw shows it.
     const skill = m.isSynthetic === true ? unsent.get(list)?.shift() : undefined;
     if (skill !== undefined) skill.skill = texts.join("\n");
+    else if (m.isSynthetic === true) list.push(unknown(m));
     else list.push({ kind: "user", text: texts.join("\n"), attachments });
   }
 
@@ -329,6 +337,14 @@ export function buildThread(events: Array<{ seq: number; message: unknown; at?: 
       case "landed":
         top.push({ kind: "status", text: `Landed on ${str(m.branch)} at ${str(m.commit).slice(0, 12)}` });
         return;
+      case "sent_files": {
+        const sent = { files: attachmentsOf(m.files), missed: missedOf(m.missed) };
+        const toolUseId = str(m.toolUseId);
+        const tool = tools.get(toolUseId);
+        if (tool !== undefined) tool.sent = sent;
+        else top.push({ kind: "tool", name: "SendUserFile", input: {}, toolUseId, seqs: [], children: [], sent });
+        return;
+      }
       case "permission_denied_hook": {
         const input = (m.input ?? {}) as { tool_use_id?: unknown; tool_name?: unknown; reason?: unknown };
         addDenied(input.tool_use_id, str(input.tool_name), input.reason, undefined, false);
@@ -427,6 +443,15 @@ function blocks(content: unknown): Block[] {
 function attachmentsOf(value: unknown): Attachment[] {
   if (!Array.isArray(value)) return [];
   return value.filter((a) => attachmentProblem(a) === null).map(({ hash, name, type, size }: Attachment) => ({ hash, name, type, size }));
+}
+
+/** A `sent_files` event's files not sent: each with a name, and why as a string. */
+function missedOf(value: unknown): Array<{ name: string; why: string }> {
+  if (!Array.isArray(value)) return [];
+  return value.flatMap((m) => {
+    const { name, why } = (m ?? {}) as { name?: unknown; why?: unknown };
+    return typeof name === "string" ? [{ name, why: str(why) }] : [];
+  });
 }
 
 /** A `tool_result`'s content: a string, or blocks whose text is joined (other blocks named by type). */
@@ -537,7 +562,7 @@ export type Run = { kind: "run"; steps: ToolItem[] };
 export type Report = { kind: "report"; toolUseId: string; text: string };
 
 /**
- * Compact's thread: replies and thinking as they are, each run of calls between them folded into one `run` item,
+ * Compact's thread: replies, thinking and files sent as they are, each run of calls between them folded into one `run` item,
  * followed by the newest report of each agent whose latest call is in it (its call, or the last `SendMessage` that
  * resumed it). Thinking with no text, and messages the thread does not know, leave nothing.
  */
@@ -568,7 +593,8 @@ export function compactSteps(items: readonly ThreadItem[]): ShownItem[] {
   for (const item of items) {
     if (item.kind === "unknown") continue;
     if (item.kind === "assistant" && item.text === "" && (item.thinking ?? "") === "") continue;
-    if (item.kind !== "tool") {
+    // Files the agent sent you are its message, not one of its calls.
+    if (item.kind !== "tool" || item.sent !== undefined) {
       close();
       shown.push(item);
       continue;

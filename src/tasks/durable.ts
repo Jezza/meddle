@@ -1481,6 +1481,7 @@ export class TaskRunner {
         ...(carryOn || train !== undefined || prompt === undefined || landed?.by === "agent" ? {} : { origin: HUMAN }),
         db: this.#db,
         approvals: this.approvals,
+        blobs: this.blobs.store,
         queue,
         ...(context.abortSignal !== undefined ? { signal: context.abortSignal } : {}),
         onMessage: (m, seq) => {

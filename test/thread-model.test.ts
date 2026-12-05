@@ -311,10 +311,12 @@ test("a skill's text goes with its Skill call, not into the thread as a message 
     { seq: 7, message: { type: "assistant", message: { id: "m7", content: [{ type: "text", text: "Done" }] }, parent_tool_use_id: null } },
     synthetic(8, "something else"),
   ]);
-  expect(items.map((i) => i.kind)).toEqual(["tool", "assistant", "tool", "assistant", "user"]);
+  expect(items.map((i) => i.kind)).toEqual(["tool", "assistant", "tool", "assistant", "unknown"]);
   expect(items[0]).toMatchObject({ name: "Skill", result: { text: "Launching skill: brainstorming" }, skill: "Base directory for this skill: /s\n\n# Brainstorming" });
   expect((items[2] as ToolItem).skill).toBeUndefined();
-  expect(items[4]).toEqual({ kind: "user", text: "something else", attachments: [] });
+  // Any other synthetic message is Claude Code's, never yours: only Raw shows it.
+  expect(items[4]).toMatchObject({ kind: "unknown", type: "user" });
+  expect(foldSteps(items).map((i) => i.kind)).toEqual(["tool", "assistant", "tool", "assistant"]);
   expect(toolTarget(items[0] as ToolItem, "/w")).toBe("brainstorming");
 });
 
@@ -749,4 +751,42 @@ test("a missing call is asked for once", () => {
   expect(callsToAsk(events, new Set())).toEqual(["toolu_a"]);
   expect(callsToAsk(events, new Set(["toolu_a"]))).toEqual([]);
   expect(callsToAsk([call(1, "toolu_a", "Agent", { description: "x" }), ...events], new Set())).toEqual([]);
+});
+
+test("files the agent sent mark its SendUserFile call, which Compact shows as Claude's message, not in a run", () => {
+  const sent = { type: "meddle", subtype: "sent_files", toolUseId: "tS", files: [shot, { bad: true }], missed: [{ name: "big.bin", why: "exceeds 64 MB" }, { why: "no name" }] };
+  const events = [
+    call(1, "tB", "Bash", { command: "ls" }),
+    answer(2, "tB", "ok"),
+    call(3, "tS", "SendUserFile", { files: ["shot.png", "big.bin"], caption: "Before vs after" }),
+    { seq: 4, message: sent },
+    answer(5, "tS", "sent"),
+  ];
+  const items = buildThread(events);
+  const send = items[1] as ToolItem;
+  expect(send.sent).toEqual({ files: [shot], missed: [{ name: "big.bin", why: "exceeds 64 MB" }] });
+  expect(send.result).toEqual({ text: "sent", isError: false });
+  expect(compactSteps(items).map((i) => i.kind)).toEqual(["run", "tool"]);
+  expect(keyOf(compactSteps(items)[1]!)).toBe("tS");
+  // An event whose call is not in the thread is a call of its own, so its files still show.
+  const alone = buildThread([{ seq: 9, message: { ...sent, toolUseId: "tX" } }]);
+  expect(alone).toEqual([{ kind: "tool", name: "SendUserFile", input: {}, toolUseId: "tX", seqs: [], children: [], sent: send.sent }]);
+});
+
+test("Claude Code's note on an image a Read returned is not a prompt of yours, at the top or in a subagent", () => {
+  const note = (seq: number, parent: string | null) => ({
+    seq,
+    message: {
+      type: "user", isSynthetic: true, parent_tool_use_id: parent,
+      message: { role: "user", content: [{ type: "text", text: "[Image: original 1082x2342, displayed at 924x2000. Multiply coordinates by 1.17 to map to original image.]" }] },
+    },
+  });
+  const items = buildThread([
+    call(1, "tR", "Read", { file_path: "/w/shot.png" }), answer(2, "tR", "[image]"), note(3, null),
+    call(4, "tA", "Agent", { description: "Look" }), call(5, "tR2", "Read", { file_path: "/w/b.png" }, "tA"), answer(6, "tR2", "[image]", "tA"), note(7, "tA"),
+  ]);
+  expect(foldSteps(items).flatMap((i) => i.kind === "explored" ? i.steps.map((s) => s.kind) : [i.kind])).toEqual(["tool", "tool"]);
+  expect(compactSteps(items).map((i) => i.kind)).toEqual(["run"]);
+  expect(foldSteps((items[2] as ToolItem).children).map((i) => i.kind)).toEqual(["explored"]);
+  expect(foldSteps(items, true).some((i) => i.kind === "unknown")).toBe(true);
 });

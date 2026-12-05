@@ -1570,6 +1570,13 @@ A file uploads to the node the page came from (`PUT /blobs`), which stores it by
 the task's node before it accepts the prompt (`attachment <name> is not on any online node` when none has it), a
 task's new node when it moves or is restored, and the page's node when it shows one (`GET /blobs/<hash>`).
 
+Claude can send you files too, with Claude Code's own `SendUserFile` tool (a screenshot, a report, a built artifact).
+meddle starts Claude Code with `CLAUDE_CODE_ATTACHMENTS_BY_PATH=1`, so Claude Code uploads nothing itself: as each call
+is made, meddle copies its files into the node's blob store the same way, and the thread shows them as Claude's
+message, under the call's caption, images as thumbnails and other files as chips. A file that could not be sent (no
+such file, not a file, over 64 MB) shows red with why, and Claude is told. Claude Code checks a call as it would a
+read, so a file outside the task's folders may ask first.
+
 ## Service
 
 To run the node as a systemd user service, look at what would be installed first:

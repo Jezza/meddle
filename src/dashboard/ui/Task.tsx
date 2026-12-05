@@ -917,8 +917,32 @@ function ExploredRow({ steps }: { steps: Explored["steps"] }) {
  * failed call stays closed, red: the agent says so when it matters. A `SendMessage` that resumed an agent is a `Message` row leading to the agent's own.
  */
 function ToolRow({ tool }: { tool: ToolItem }) {
+  if (tool.sent !== undefined) return <SentFiles tool={tool} sent={tool.sent} />;
   if (tool.messageTo !== undefined) return <TaskMessageRow tool={tool} to={tool.messageTo} />;
   return tool.resumes !== undefined ? <MessageRow tool={tool} resumes={tool.resumes} /> : <CallRow tool={tool} />;
+}
+
+/**
+ * Files the agent sent you (`SendUserFile`), as its message: the call's caption, then the files as a prompt's show,
+ * then each it named that was not sent, red, with why.
+ */
+function SentFiles({ tool, sent }: { tool: ToolItem; sent: NonNullable<ToolItem["sent"]> }) {
+  const caption = (tool.input as { caption?: unknown } | null)?.caption;
+  return (
+    <div class="sent" data-call={tool.toolUseId}>
+      {typeof caption === "string" && caption.trim() !== "" && <div class="sent-caption">{caption}</div>}
+      <AttachmentList attachments={sent.files} />
+      {sent.missed.length > 0 && (
+        <div class="attachments">
+          {sent.missed.map((m, i) => (
+            <span key={i} class="att failed" title={`${m.name}: ${m.why}`}>
+              <span class="att-bad"><Iconoir name="warning" /></span><span class="att-name">{m.name}</span><span class="att-size">{m.why}</span>
+            </span>
+          ))}
+        </div>
+      )}
+    </div>
+  );
 }
 
 /** A message's sender, by its task's title, leading to that task. */

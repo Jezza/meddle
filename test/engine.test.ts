@@ -13,6 +13,8 @@ import { findSocket } from "../src/engine/peer-socket";
 import type { Attachment, Prompt } from "../src/blobs/attachment";
 import { loadConfig, ensureDataDirs, paths } from "../src/config";
 import { DEFAULT_CONTEXT } from "../src/projects/context";
+import { BlobStore } from "../src/blobs/store";
+import { writeFile } from "node:fs/promises";
 const replay = `${import.meta.dir}/fake-claude/replay.ts`;
 const att: Attachment = { hash: "a".repeat(64), name: "a.png", type: "image/png", size: 3 };
 async function setup() {
@@ -551,4 +553,20 @@ test("a message Claude Code never starts fails its message-only turn", async () 
   const { done } = runTurn({ input: { ...input, extraEnv: { ...fixture("hello"), MEDDLE_FIXTURE_PEER: "1", MEDDLE_FIXTURE_PEER_IGNORE: "1" } }, db, approvals: new Approvals(), inbox: box });
   await expect(done).rejects.toThrow("the message was not taken");
   expect(box.untaken().map(u => u.prompt.text)).toEqual(["hi"]);
+});
+test("files the agent sends go into the blob store and the log as sent_files; the agent hears of any not sent", async () => {
+  const { cfg, db, input, fixture } = await setup();
+  const blobs = new BlobStore(paths(cfg).blobs);
+  // The stand-in runs in the task's folder, as Claude Code does: a relative path is under it.
+  await writeFile(`${input.manifest.projects[0]!.replica}/report.md`, "# Report\n");
+  const env = { ...fixture("hello"), MEDDLE_FIXTURE_TOOL_USE: "SendUserFile", MEDDLE_FIXTURE_TOOL_INPUT: JSON.stringify({ files: ["report.md", "gone.png"] }) };
+  const { done } = runTurn({ input: { ...input, extraEnv: env }, prompt: { text: "Send the report.", attachments: [] }, db, approvals: new Approvals(), blobs });
+  expect((await done).type).toBe("result");
+  const sent = listEvents(db, "abc").map(e => e.message as any).filter(m => m.subtype === "sent_files");
+  expect(sent).toEqual([{
+    type: "meddle", subtype: "sent_files", toolUseId: "toolu_replay",
+    files: [{ hash: expect.any(String), name: "report.md", type: "text/markdown", size: 9 }],
+    missed: [{ name: "gone.png", why: "no such file" }],
+  }]);
+  expect(readFileSync(blobs.path(sent[0].files[0].hash), "utf8")).toBe("# Report\n");
 });

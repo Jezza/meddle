@@ -13,8 +13,9 @@
 // MEDDLE_FIXTURE_BY_TOKEN=<token>=<path>,<token>=<path> (the recording of the entry whose token is the
 // CLAUDE_CODE_OAUTH_TOKEN this run got; MEDDLE_FIXTURE when none is),
 // MEDDLE_FIXTURE_TOOL_USE=<tool> (before the first `result`, as Claude Code does once that tool has run, calls each
-// `PostToolUse` hook the host registered at `initialize` whose matcher matches <tool>), and with
-// MEDDLE_FIXTURE_TOOL_USE_EXIT=1 then exits once the host answered them, with no `result` (a turn that fails).
+// `PostToolUse` hook the host registered at `initialize` whose matcher matches <tool>, and goes on once they answered), and with
+// MEDDLE_FIXTURE_TOOL_USE_EXIT=1 then exits once the host answered them, with no `result` (a turn that fails);
+// MEDDLE_FIXTURE_TOOL_INPUT=<json> is the call's `tool_input` the hooks get (`{}` when not set).
 // MEDDLE_FIXTURE_PEER=1 (stand in for Claude Code's peer messaging: register in <CLAUDE_CONFIG_DIR>/sessions as
 // `<pid>.json`, named CLAUDE_CODE_SESSION_NAME, with a key, and listen on a socket, at --messaging-socket-path if given; a message written there after its
 // auth line is a user message like one on stdin, reported `command_lifecycle` `queued` as it arrives, `started` as the
@@ -58,6 +59,7 @@ const backgroundMs = Number(process.env.MEDDLE_FIXTURE_BACKGROUND_MS ?? 0);
 const resultsMs = Number(process.env.MEDDLE_FIXTURE_RESULTS_MS ?? 0);
 const toolUse = process.env.MEDDLE_FIXTURE_TOOL_USE;
 const exitAfterToolUse = process.env.MEDDLE_FIXTURE_TOOL_USE_EXIT === "1";
+const toolInput: unknown = JSON.parse(process.env.MEDDLE_FIXTURE_TOOL_INPUT ?? "{}");
 /** The hooks the host registered with its `initialize` request, by event. */
 let hooks: Record<string, HookMatcher[]> = {};
 let resultsEmitted = 0;
@@ -280,7 +282,7 @@ function toolUsed(tool: string): number {
     for (const id of m.hookCallbackIds ?? []) {
       const input = {
         hook_event_name: "PostToolUse", session_id: sessionArg() ?? "", transcript_path: "", cwd: process.cwd(),
-        tool_name: tool, tool_input: {}, tool_response: {}, tool_use_id: "toolu_replay",
+        tool_name: tool, tool_input: toolInput, tool_response: {}, tool_use_id: "toolu_replay",
       };
       write(JSON.stringify({ type: "control_request", request_id: `replay-hook-${n++}`, request: { subtype: "hook_callback", callback_id: id, input, tool_use_id: "toolu_replay" } }));
     }
@@ -342,11 +344,9 @@ for (const step of steps.slice(0, lastEmit + 1)) {
   if ("need" in step) { await waitFor(step.need, step.uuid); continue; }
   if (step.frame.type === "result" && toolUse !== undefined && !toolCalled) {
     toolCalled = true;
-    const called = toolUsed(toolUse);
-    if (exitAfterToolUse) {
-      await hooksAnswered(called);
-      await finish();
-    }
+    // Claude Code goes on once the hooks have answered, as it does after a tool has run.
+    await hooksAnswered(toolUsed(toolUse));
+    if (exitAfterToolUse) await finish();
   }
   if (step.frame.type === "result" && resultsMs > 0) await sleep(resultsMs);
   if (step.frame.subtype === "task_notification" && backgroundMs > 0) await sleep(backgroundMs);
