@@ -1,7 +1,7 @@
 // The thread a task's event log renders as: pure, so it is tested without a DOM or a link.
 import { type Attachment, attachmentProblem, type PeerFrom } from "../../blobs/attachment";
 import { taskTarget } from "../../engine/task-target";
-import { type AgentEntry, isProgress, type Live } from "../../state/contracts";
+import { type AgentEntry, isEmptyTurnEnd, isProgress, type Live } from "../../state/contracts";
 import type { DiffRow, Hunk } from "./diff-model";
 
 export type ThreadItem =
@@ -78,6 +78,10 @@ export function buildThread(events: Array<{ seq: number; message: unknown; at?: 
   const denials = new Map<string, DeniedItem>();
   /** By the list they are in, Skill calls whose result has landed and whose skill's text has not, in call order. */
   const unsent = new Map<ThreadItem[], ToolItem[]>();
+  /** The agent rows whose latest notice said they wait on their own commands, so that the next says nothing new. */
+  const waiting = new Set<ToolItem>();
+  /** The rate limit last said (status and kind); null while it is plainly allowed. */
+  let limit: string | null = null;
 
   /** Where a message with this parent goes: under its call when the call is known, else at the top. */
   const listFor = (parent: unknown): ThreadItem[] =>
@@ -88,12 +92,12 @@ export function buildThread(events: Array<{ seq: number; message: unknown; at?: 
     if (isProgress(m)) continue;
     switch (m.type) {
       case "rate_limit_event": {
-        // Every turn reports its rate limit; only one that is not plainly allowed says something.
+        // Every API call reports its rate limit; one not plainly allowed says so, once until it changes.
         const info = (m.rate_limit_info ?? {}) as { status?: unknown; rateLimitType?: unknown };
-        if (info.status !== "allowed") {
-          const kind = typeof info.rateLimitType === "string" ? ` (${info.rateLimitType})` : "";
-          top.push({ kind: "status", text: `Rate limit ${String(info.status)}${kind}` });
-        }
+        const kind = typeof info.rateLimitType === "string" ? ` (${info.rateLimitType})` : "";
+        const text = info.status === "allowed" ? null : `Rate limit ${String(info.status)}${kind}`;
+        if (text !== null && text !== limit) top.push({ kind: "status", text });
+        limit = text;
         break;
       }
       case "assistant":
@@ -109,7 +113,7 @@ export function buildThread(events: Array<{ seq: number; message: unknown; at?: 
         addSystem(m);
         break;
       case "result":
-        top.push({ kind: "status", text: resultText(m), at });
+        if (!isEmptyTurnEnd(m)) top.push({ kind: "status", text: resultText(m), at });
         break;
       case "meddle":
         addMeddle(m);
@@ -286,11 +290,15 @@ export function buildThread(events: Array<{ seq: number; message: unknown; at?: 
       // Right under its own row, the row's exit says it all.
       if (top.at(-1) !== row) top.push({ kind: "status", text });
     } else {
+      // An agent pausing for its own commands is woken by each of them: it says so once, until it ends.
       const label = `Agent "${str((row.input as { description?: unknown } | null)?.description)}"`;
-      top.push({
-        kind: "status",
-        text: summary.startsWith(NOT_REPORTED) ? `${label} is waiting on its own commands` : `${label} ${AGENT_ENDS[status] ?? (status || "ended")}`,
-      });
+      if (!summary.startsWith(NOT_REPORTED)) {
+        waiting.delete(row);
+        top.push({ kind: "status", text: `${label} ${AGENT_ENDS[status] ?? (status || "ended")}` });
+      } else if (!waiting.has(row)) {
+        waiting.add(row);
+        top.push({ kind: "status", text: `${label} is waiting on its own commands` });
+      }
     }
   }
 
@@ -549,6 +557,18 @@ export function threadEvents<E extends { seq: number }>(loaded: Iterable<E>, who
   for (const e of loaded) bySeq.set(e.seq, whole.get(e.seq) ?? e);
   for (const [seq, e] of strays) if (!bySeq.has(seq)) bySeq.set(seq, e);
   return [...bySeq.values()].sort((a, b) => a.seq - b.seq);
+}
+
+/**
+ * Whether events from before those the thread holds (`held`, strays too) bring it an item of its own, rather than all
+ * landing in rows it already shows (an agent's run, its call fetched apart).
+ */
+export function reachesTop<E extends { seq: number; message: unknown }>(earlier: readonly E[], held: readonly E[]): boolean {
+  const bySeq = new Map<number, E>();
+  for (const e of held) bySeq.set(e.seq, e);
+  const before = buildThread([...bySeq.values()].sort((a, b) => a.seq - b.seq)).length;
+  for (const e of earlier) if (!bySeq.has(e.seq)) bySeq.set(e.seq, e);
+  return buildThread([...bySeq.values()].sort((a, b) => a.seq - b.seq)).length > before;
 }
 
 /** The view a browser stored; Compact for none, or for anything that is not a view. */

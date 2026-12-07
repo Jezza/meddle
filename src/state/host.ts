@@ -56,6 +56,7 @@ import { detailed, shaper } from "./lean";
 import {
   AgentLogSchema,
   BranchSchema,
+  isEmptyTurnEnd,
   isProgress,
   NodeObject,
   NodeStore,
@@ -450,6 +451,7 @@ export function createNodeHost(deps: NodeHostDeps): Host {
       // The turn recorded the reading before this event went out.
       if (m.type === "rate_limit_event") await refreshUsage(ctx);
       if (m.type === "result") {
+        if (isEmptyTurnEnd(m)) return;
         const error = resultError(m);
         // A turn its token failed says so in the `token_fault` that follows (or reruns with the next token): one
         // notification, not a `failed` as well.

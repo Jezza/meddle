@@ -29,7 +29,7 @@ import { UsageMeter } from "./Usage";
 import { contextMeter, readAgo, windowMeter } from "./usage-model";
 import {
   activity, activityLine, agentEndNote, backgroundMeta, buildThread, callRuns, callsToAsk, compactSteps, cutSeqs, cwdOf, duration, EDITS, editDiff, exitCode,
-  type Explored, exploredLine, foldSteps, holdsCall, isAgentCall, isLook, isRunning, keyOf, sessionView, type ShownItem, textLines,
+  type Explored, exploredLine, foldSteps, holdsCall, isAgentCall, isLook, isRunning, keyOf, reachesTop, sessionView, type ShownItem, textLines,
   threadEvents, toolSummary, toolTarget, type ToolItem, type View, workspaceSource,
 } from "./thread-model";
 
@@ -633,7 +633,7 @@ function Thread({ task, session, readOnly, working, turnLive, view, agents, focu
       };
       try {
         const held = () => [...pages, ...latest.current];
-        for (let from = start, asked = onePage; ; asked = false) {
+        for (let from = start, asked = onePage; ;) {
           const pick = picked();
           const short = pick !== null && from !== undefined && (from > pick.seq || !holdsCall(held(), pick.holder));
           if (pick !== null && !short) {
@@ -650,6 +650,9 @@ function Thread({ task, session, readOnly, working, turnLive, view, agents, focu
           if (asked) stick.current = false;
           pages = [...earlier, ...pages];
           from = last || next <= 1 ? undefined : next;
+          // The page you asked for may lie wholly inside an agent's run, in a row already shown: it would show nothing
+          // new, so pages go on until one does.
+          asked = asked && !reachesTop(pages, latest.current);
         }
       } finally {
         show();

@@ -2,9 +2,10 @@
 import { test, expect } from "bun:test";
 import {
   activity, activityLine, agentEndNote, backgroundMeta, buildThread, callRuns, callsToAsk, compactSteps, cwdOf, duration, editDiff, exitCode, exploredLine, foldSteps,
-  cutSeqs, holdsCall, isRunning, keyOf, missingCalls, relativePath, sessionView, threadEvents, toolSummary, toolTarget, type ThreadItem, type ToolItem,
+  cutSeqs, holdsCall, isRunning, keyOf, missingCalls, reachesTop, relativePath, sessionView, threadEvents, toolSummary, toolTarget, type ThreadItem, type ToolItem,
   viewOf, workspaceSource,
 } from "../src/dashboard/ui/thread-model";
+import { isEmptyTurnEnd } from "../src/state/contracts";
 import type { Attachment } from "../src/blobs/attachment";
 
 const shot: Attachment = { hash: "a".repeat(64), name: "shot.png", type: "image/png", size: 1000 };
@@ -104,6 +105,18 @@ test("a turn's end carries when it was logged", () => {
     { kind: "status", text: "Turn finished · 2 turns · 1.5 s · $0.0100", at: "2026-11-17T10:00:00.000Z" },
     { kind: "status", text: "Turn failed: error_during_execution" },
   ]);
+});
+
+test("a turn in which Claude never ran leaves no line", () => {
+  // Claude Code wakes the session on an agent's notice it does not pass on, and ends that wake at once.
+  const items = buildThread([
+    { seq: 1, message: { type: "result", subtype: "success", num_turns: 0, duration_ms: 5, total_cost_usd: 159.2 } },
+    { seq: 2, message: { type: "result", subtype: "error_during_execution", num_turns: 0 } },
+  ]);
+  expect(items).toEqual([{ kind: "status", text: "Turn failed: error_during_execution · 0 turns" }]);
+  expect(isEmptyTurnEnd({ type: "result", subtype: "success", num_turns: 0 })).toBe(true);
+  expect(isEmptyTurnEnd({ type: "result", subtype: "success", num_turns: 1 })).toBe(false);
+  expect(isEmptyTurnEnd({ type: "result", subtype: "error_during_execution", num_turns: 0 })).toBe(false);
 });
 
 test("a token fault renders as a status line", () => {
@@ -328,6 +341,23 @@ test("a rate limit event says something only when the limit is not plainly allow
   expect(items).toEqual([{ kind: "status", text: "Rate limit allowed_warning (five_hour)" }]);
 });
 
+test("a rate limit says so once until it changes", () => {
+  const limit = (seq: number, status: string, rateLimitType?: string) => ({ seq, message: { type: "rate_limit_event", rate_limit_info: { status, rateLimitType } } });
+  const items = buildThread([
+    limit(1, "allowed_warning", "seven_day"),
+    limit(2, "allowed_warning", "seven_day"),
+    limit(3, "allowed_warning", "five_hour"),
+    limit(4, "allowed_warning", "five_hour"),
+    limit(5, "allowed"),
+    limit(6, "allowed_warning", "five_hour"),
+  ]);
+  expect(items).toEqual([
+    { kind: "status", text: "Rate limit allowed_warning (seven_day)" },
+    { kind: "status", text: "Rate limit allowed_warning (five_hour)" },
+    { kind: "status", text: "Rate limit allowed_warning (five_hour)" },
+  ]);
+});
+
 test("a task notification shows its summary, with how the task ended when the summary does not say", () => {
   const note = (seq: number, status: string, summary: string) =>
     ({ seq, message: { type: "system", subtype: "task_notification", task_id: "b1", status, summary } });
@@ -484,6 +514,30 @@ test("an agent's notice that it has not reported yet says it waits on its own co
       summary: "This agent has not reported yet: it is waiting on its own background work and will deliver its report through SubagentHandback when that finishes." }),
   ]);
   expect(items.at(-1)).toEqual({ kind: "status", text: 'Agent "Implement Task 7" is waiting on its own commands' });
+});
+
+test("an agent that keeps waiting on its own commands says so once, until it ends", () => {
+  const waiting = (seq: number) => sys(seq, "task_notification", { task_id: "a1", tool_use_id: "tA", status: "completed",
+    summary: "This agent has not reported yet: it is waiting on its own background work and will deliver its report through SubagentHandback when that finishes." });
+  const items = buildThread([
+    call(1, "tA", "Agent", { description: "Implement Task 7" }),
+    agentStart(2),
+    waiting(3),
+    agentStart(4),
+    waiting(5),
+    agentStart(6),
+    waiting(7),
+    agentStart(8),
+    sys(9, "task_notification", { task_id: "a1", tool_use_id: "tA", status: "completed", summary: "This agent's report was delivered to you as a message…" }),
+    call(10, "tS", "SendMessage", { to: "a1", message: "Fix it" }),
+    agentStart(11, { tool_use_id: "tS" }),
+    waiting(12),
+  ]);
+  expect(items.filter((i) => i.kind === "status")).toEqual([
+    { kind: "status", text: 'Agent "Implement Task 7" is waiting on its own commands' },
+    { kind: "status", text: 'Agent "Implement Task 7" finished' },
+    { kind: "status", text: 'Agent "Implement Task 7" is waiting on its own commands' },
+  ]);
 });
 
 test("the line under the thread waits on agents while the main session has nothing of its own running", () => {
@@ -789,4 +843,21 @@ test("Claude Code's note on an image a Read returned is not a prompt of yours, a
   expect(compactSteps(items).map((i) => i.kind)).toEqual(["run"]);
   expect(foldSteps((items[2] as ToolItem).children).map((i) => i.kind)).toEqual(["explored"]);
   expect(foldSteps(items, true).some((i) => i.kind === "unknown")).toBe(true);
+});
+
+test("reachesTop: earlier events reach the thread only when they bring it a row of its own", () => {
+  // The Agent call is held (fetched apart), and its agent's later steps are loaded.
+  const held = [
+    call(1, "tA", "Agent", { description: "Implement Task 1" }),
+    call(50, "tX", "Bash", { command: "ls" }, "tA"),
+    answer(51, "tX", "x", "tA"),
+  ];
+  // A page wholly inside the agent's run nests in its row.
+  const inside = [call(20, "tB", "Bash", { command: "pwd" }, "tA"), answer(21, "tB", "/", "tA")];
+  expect(reachesTop(inside, held)).toBe(false);
+  // One with the main session's own message adds to the thread.
+  const reply = { seq: 10, message: { type: "assistant", message: { id: "m1", content: [{ type: "text", text: "Starting Task 1." }] } } };
+  expect(reachesTop([reply, ...inside], held)).toBe(true);
+  // Events the thread already holds bring nothing.
+  expect(reachesTop([held[0]!], held)).toBe(false);
 });

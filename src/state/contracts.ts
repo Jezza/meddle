@@ -720,6 +720,15 @@ export function isProgress(m: { type?: unknown; subtype?: unknown }): boolean {
   return PROGRESS_KINDS.includes(typeof m.subtype === "string" ? `${String(m.type)}:${m.subtype}` : String(m.type));
 }
 
+/**
+ * Whether a message ends a turn in which Claude never ran: Claude Code wakes the session on a background task's notice
+ * it does not pass on (an agent pausing for its own commands), and ends the wake at once. Neither the thread nor a
+ * notification says anything of it.
+ */
+export function isEmptyTurnEnd(m: { type?: unknown; subtype?: unknown; num_turns?: unknown }): boolean {
+  return m.type === "result" && m.subtype === "success" && m.num_turns === 0;
+}
+
 /** What streams in a running turn after the last event in its log; null when nothing is streaming. */
 const LiveSchema = Nullable(Type.Object({
   text: Type.String(),
