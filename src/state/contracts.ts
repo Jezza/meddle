@@ -243,7 +243,10 @@ const nodeMethods = {
       /** Files on the first prompt, each already in a node's blob store; none when absent. */
       attachments: Type.Optional(Type.Array(AttachmentSchema)),
       node: Type.Optional(Nullable(Type.String())),
-      /** The model and effort the task's turns use, where the user chose them; else the pool's defaults. */
+      /**
+       * The model and effort the task's turns use, where the user chose them; else the pool's defaults. Each takes what
+       * `defaults.model` and `defaults.effort` take (`modelProblem`, `effortProblem`), refused otherwise.
+       */
       model: Type.Optional(Type.String()),
       effort: Type.Optional(Type.String()),
       /**

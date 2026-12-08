@@ -63,7 +63,7 @@ export const MAX_POOL_ENV = 65536;
 const CONTROL = /[\x00-\x08\x0a-\x1f\x7f-\x9f]/;
 const BAD_VALUE = `setting value must be at most ${MAX_SETTING_VALUE} characters with no control characters`;
 /** The keys whose value may not be empty: an empty jj identity overrides the node's own and jj refuses to push. */
-const NON_EMPTY = new Set(["jj.user", "jj.email", "lighthouse.url", "defaults.model"]);
+const NON_EMPTY = new Set(["jj.user", "jj.email", "lighthouse.url"]);
 /** The efforts `defaults.effort` may name. */
 export const EFFORT_LEVELS: readonly string[] = ["low", "medium", "high", "xhigh", "max"];
 /** The model and effort of a task that chose none while the pool sets none. */
@@ -90,14 +90,35 @@ function keyProblem(key: string): string | null {
 }
 
 /**
+ * Why `value` may not be a task's model, `name` being what gave it (`<name> must be at most … characters with no
+ * control characters`, `<name> must not be empty`), or null when it may: the rule for `defaults.model` and for a
+ * task's own (`task new --model`, a new task's `model`).
+ */
+export function modelProblem(name: string, value: string): string | null {
+  if (value.length > MAX_SETTING_VALUE || CONTROL.test(value)) {
+    return `${name} must be at most ${MAX_SETTING_VALUE} characters with no control characters`;
+  }
+  return value === "" ? `${name} must not be empty` : null;
+}
+
+/**
+ * Why `value` may not be a task's effort, `name` being what gave it (`<name> must be one of …`), or null when it is one
+ * of `EFFORT_LEVELS`: the rule for `defaults.effort` and for a task's own (`task new --effort`, a new task's `effort`).
+ */
+export function effortProblem(name: string, value: string): string | null {
+  return EFFORT_LEVELS.includes(value) ? null : `${name} must be one of ${EFFORT_LEVELS.join(", ")}`;
+}
+
+/**
  * Why `value` may not be stored under `key` (`setting value must be …`, `<key> must not be empty`,
- * `limits.running must be …`), or null when it may.
+ * `limits.running must be …`, `modelProblem`, `effortProblem`), or null when it may.
  */
 function valueProblem(key: string, value: string): string | null {
   if (value.length > MAX_SETTING_VALUE || CONTROL.test(value)) return BAD_VALUE;
   if (NON_EMPTY.has(key) && value === "") return `${key} must not be empty`;
+  if (key === "defaults.model") return modelProblem(key, value);
+  if (key === "defaults.effort") return effortProblem(key, value);
   if (key === "limits.running" && nonNegativeInteger(value) === null) return "limits.running must be a non-negative integer";
-  if (key === "defaults.effort" && !EFFORT_LEVELS.includes(value)) return `defaults.effort must be one of ${EFFORT_LEVELS.join(", ")}`;
   if ((key === "update.within" || key === "update.health") && parseDuration(value) === null) {
     return `${key} must be a duration such as 90s, 30m or 1h`;
   }

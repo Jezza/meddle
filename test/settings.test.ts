@@ -4,7 +4,7 @@ import { mkdtemp, rm } from "node:fs/promises";
 import { loadConfig, type NodeConfig } from "../src/config";
 import { buildEnv, type EngineInput } from "../src/engine/options";
 import { initColocated, jj, jjEnv } from "../src/jj";
-import { DESCRIBE_PROMPT, MAX_POOL_ENV, MAX_SETTING_KEY, MAX_SETTING_VALUE, PoolSettings, discoveryLighthouseUrl, reservedEnv, type SettingRow } from "../src/pool/settings";
+import { DESCRIBE_PROMPT, EFFORT_LEVELS, effortProblem, MAX_POOL_ENV, MAX_SETTING_KEY, MAX_SETTING_VALUE, modelProblem, PoolSettings, discoveryLighthouseUrl, reservedEnv, type SettingRow } from "../src/pool/settings";
 import { PoolStore } from "../src/pool/store";
 import { openDb } from "../src/store/db";
 import { twoPoolNodes } from "./pool-helpers";
@@ -334,6 +334,25 @@ test("default model and effort: unset reads opus at medium, a bad effort or empt
   expect(settings.defaultEffort()).toBe("high");
   expect(() => settings.set("defaults.effort", "huge")).toThrow("defaults.effort must be one of");
   expect(() => settings.set("defaults.model", "")).toThrow("must not be empty");
+});
+
+test("a task's own model and effort follow the defaults' rules: what config set refuses, modelProblem and effortProblem refuse", () => {
+  const { settings } = fresh();
+  const models = ["opus", "claude-sonnet-5-5", " ", "x".repeat(MAX_SETTING_VALUE), "", "a\nb", "x".repeat(MAX_SETTING_VALUE + 1)];
+  for (const model of models) {
+    const refused = (() => { try { settings.set("defaults.model", model); return false; } catch { return true; } })();
+    expect([model, modelProblem("--model", model) !== null]).toEqual([model, refused]);
+  }
+  for (const effort of [...EFFORT_LEVELS, "", "huge", "High"]) {
+    const refused = (() => { try { settings.set("defaults.effort", effort); return false; } catch { return true; } })();
+    expect([effort, effortProblem("--effort", effort) !== null]).toEqual([effort, refused]);
+  }
+  expect(modelProblem("--model", "")).toBe("--model must not be empty");
+  expect(modelProblem("--model", "a\nb")).toBe(`--model must be at most ${MAX_SETTING_VALUE} characters with no control characters`);
+  expect(effortProblem("--effort", "huge")).toBe("--effort must be one of low, medium, high, xhigh, max");
+  // The defaults' own messages are as they were.
+  expect(() => settings.set("defaults.model", "")).toThrow("defaults.model must not be empty");
+  expect(() => settings.set("defaults.effort", "huge")).toThrow("defaults.effort must be one of low, medium, high, xhigh, max");
 });
 
 test("describe.prompt defaults, can be set, falls back when empty, and takes no newline", () => {

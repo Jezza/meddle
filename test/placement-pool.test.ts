@@ -219,6 +219,38 @@ test("a new task's permission mode is its first turn's, here and on a peer; not 
   }
 }, 60_000);
 
+test("a new task's model and effort take what defaults.model and defaults.effort take; anything else is refused before anything is written", async () => {
+  const { A, B, close } = await twoPoolNodes();
+  const linked = linkClient(A.host);
+  try {
+    await peerReady(A, B);
+    const nodeA = await linked.client.get(NodeObject, {});
+    try {
+      const rows = listLineRows(A.db, A.project.id).length;
+      for (const [turn, error] of [
+        [{ effort: "huge" }, "effort must be one of low, medium, high, xhigh, max"],
+        [{ model: "" }, "model must not be empty"],
+        [{ model: "a\u0007b" }, "model must be at most 4096 characters with no control characters"],
+      ] as const) {
+        for (const node of ["here", B.id] as const) {
+          await expect(nodeA.createTask({ title: "t", projects: [{ id: A.project.id }], node, ...turn })).rejects.toThrow(error);
+        }
+      }
+      expect(listTasks(A.db)).toEqual([]);
+      expect(listTasks(B.db)).toEqual([]);
+      expect(listLineRows(A.db, A.project.id)).toHaveLength(rows);
+
+      const ok = await nodeA.createTask({ title: "t", projects: [{ id: A.project.id }], node: B.id, model: "claude-sonnet-5-5", effort: "xhigh" });
+      expect(getTaskSettings(B.db, ok.manifest.id)).toEqual({ model: "claude-sonnet-5-5", effort: "xhigh" });
+    } finally {
+      nodeA.release();
+    }
+  } finally {
+    await linked.close();
+    await close();
+  }
+}, 60_000);
+
 test("PeerObject.createTaskAt (and the train's calls) refuses a peer that is not a member, before creating anything", async () => {
   const db = openDb(":memory:");
   const created: unknown[] = [];

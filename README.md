@@ -348,7 +348,7 @@ one, and sets a key picked from the table below (an `env.` key with the name typ
 | `lighthouse.url` | The discovery lighthouse, applied live; it cannot be set empty. A node that sets `MEDDLE_LIGHTHOUSE_URL` (even empty, which turns discovery off there) uses its own instead. |
 | `limits.running` | How many turns a node runs at once before placement treats it as full (a non-negative integer; `0`, the default, is unlimited). A node that sets `MEDDLE_MAX_RUNNING` uses its own instead. |
 | `roster.forget` | How long, in seconds, a member may go unheard of before a node counts it gone ([Addresses and forgetting](#addresses-and-forgetting)): `0` never, else at least `60`; `900` (three lighthouse announce TTLs) when unset. A node that sets `MEDDLE_FORGET_MS` uses its own instead. |
-| `defaults.model`, `defaults.effort` | The model, and the effort (`low`, `medium`, `high`, `xhigh` or `max`), of a turn whose task chose none, and what the dashboard picks for a new task; unset, `opus` and `medium`. A model cannot be set empty. |
+| `defaults.model`, `defaults.effort` | The model, and the effort (`low`, `medium`, `high`, `xhigh` or `max`), of a turn whose task chose none, and what the dashboard picks for a new task; unset, `opus` and `medium`. A model cannot be set empty. One task can choose its own instead (`task new --model`/`--effort`, or the dashboard's pickers), which these do not change. |
 | `describe.prompt` | One line (no newline, at most 4096 characters) that the merge train gives an agent to describe its work: a task whose revisions land undescribed gets it as a turn of its own (see [The merge train](#the-merge-train)), and the merge agent gets it for the merge it checked. `Add a description (4-7 words) to your revision(s).` when unset or empty. A prepare turn asks for it after squashing the task's revisions into one. Every project task's `CLAUDE.md` also asks the agent to describe each revision it makes (`jj describe`), and a turn rewrites the task's `CLAUDE.md` at its start when it differs from what meddle generates, so tasks made earlier ask it too. |
 | `update.within` | How long a rollout has, from its start, to be confirmed before it fails and rolls back ([Updating the pool](#updating-the-pool)): a duration such as `90s`, `30m` or `1h`; `30m` when unset. `meddle update --within` overrides it for one rollout. |
 | `update.health` | How long each node has, from its swap, to report healthy on the new build: a duration of at least `30s`; `2m` when unset. A rollout takes the value it starts with. |
@@ -461,8 +461,13 @@ none the task has no project (in a checkout of this node, it is the checkout's p
 project starts (see [Where a task starts](#where-a-task-starts)); either one before any `--project` is a usage error
 (except in a checkout of this node with no `--project` at all, where they apply to the checkout's project),
 and so is `--edit` without `--rev` (`meddle: --edit needs --rev`). `--model <m>` (an alias such as `opus` or `sonnet`,
-or a model id) and `--effort <e>` (`low`, `medium`, `high`, `xhigh` or `max`) set the model and effort of the task's
-turns, as the dashboard's pickers do; without them its turns take the pool's `defaults.model` and `defaults.effort`.
+or a model id) and `--effort <e>` (`low`, `medium`, `high`, `xhigh` or `max`) set the model and effort of this task's
+turns, all of them, as the dashboard's pickers do, without touching the pool's defaults or any other task; they take
+what `config set defaults.model` and `defaults.effort` take, and anything else is refused before the task is made
+(`meddle: --effort must be one of low, medium, high, xhigh, max`, `meddle: --model must not be empty`). The task keeps
+them when it moves to another node, when a turn is retried, and when it is archived and restored; the dashboard's task
+bar and `task list --json` show them. Without them its turns take the pool's `defaults.model` and `defaults.effort`
+as they are when each turn starts.
 `--permission-mode <mode>` (`default`, `acceptEdits`, `bypassPermissions`, `plan`, `dontAsk` or `auto`) is the mode its
 turns start in, the first one included. `--file <path>`, once per file, attaches files (at most 64 MB each) to the
 first prompt, as the dashboard's composer does: the command uploads them to this node first, and the node the task
@@ -529,8 +534,9 @@ tasks at once, so a node costs about one round trip; archived tasks are read as 
 for a task command to take one's prefix). An offline member's are not listed, and a line on stderr says how many it
 had when last heard of (or that a member online did not answer within 10 s). `task list --json` prints the same tasks
 as one JSON array (`[]` for none), archived ones only with `--archived`: each `{"id", "state", "node", "host",
-"projects", "title"}`, `node` the full node id, `host` null when the node has not sent its hostname, and `projects`
-each `{"id", "name"}`.
+"projects", "title", "model", "effort"}`, `node` the full node id, `host` null when the node has not sent its hostname,
+`projects` each `{"id", "name"}`, and `model` and `effort` what the task's turns use: its own (`task new --model` and
+`--effort`, or the dashboard's pickers), else the pool's `defaults.model` and `defaults.effort`.
 
 Each node keeps its own repo of every project, its service repo, where the project's tasks are jj workspaces; you
 never work in it. You work in checkouts: your folder after `project add`, or one `checkout` clones, on any machine of

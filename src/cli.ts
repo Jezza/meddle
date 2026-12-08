@@ -30,7 +30,7 @@ import { poolProjects, projectLine, resolveProject, resolveRemovable } from "./p
 import { dedupe } from "./pool/report";
 import { startPool, type PoolRuntime } from "./pool/runtime";
 import { PoolStore, rosterName } from "./pool/store";
-import { EFFORT_LEVELS } from "./pool/settings";
+import { effortProblem, modelProblem } from "./pool/settings";
 import { ensurePlugins, profileHooks, profileWord, seedProfile } from "./profile";
 import { allWaitingHeadRows, listHeadRows } from "./pool/heads";
 import { scopeLines } from "./scopes/lines";
@@ -1061,8 +1061,14 @@ function createTask(
 /** How long `task list` waits for an online member to list its tasks before it reports the member and goes on. */
 const REMOTE_TASKS_MS = 10_000;
 
-/** One task as `task list` prints it. */
-type TaskLine = { id: string; state: string; title: string; projects: string[]; projectIds: string[]; createdAt: string };
+/**
+ * One task as `task list` prints it; `model` and `effort` are the ones the task chose, null where its turns take the
+ * pool's defaults.
+ */
+type TaskLine = {
+  id: string; state: string; title: string; projects: string[]; projectIds: string[]; createdAt: string;
+  model: string | null; effort: string | null;
+};
 
 /** The tasks on the node `host` serves, each oldest first, and the ids of those archived there. */
 type NodeTasks = { tasks: TaskLine[]; archivedIds: string[] };
@@ -1085,7 +1091,10 @@ async function tasksOf(host: Host, archived: boolean): Promise<NodeTasks> {
     const task = await host.get(TaskObject, { id });
     try {
       const m = task.manifest.value;
-      return { id, state: task.state.value, title: m.title, projects: m.projects.map((p) => p.name), projectIds: m.projects.map((p) => p.id), createdAt: m.createdAt };
+      return {
+        id, state: task.state.value, title: m.title, projects: m.projects.map((p) => p.name), projectIds: m.projects.map((p) => p.id),
+        createdAt: m.createdAt, model: task.model.value, effort: task.effort.value,
+      };
     } finally {
       task.release();
     }
@@ -1108,6 +1117,8 @@ type PoolTasks = {
   localRows: Map<string, string>;
   /** Why some members' tasks are missing: one line each (offline, gone, not answering). */
   unread: string[];
+  /** The pool's `defaults.model` and `defaults.effort` (else the fallbacks): what a task that chose none uses. */
+  defaults: { model: string; effort: string };
 };
 
 /**
@@ -1119,10 +1130,13 @@ async function collectTasks(client: Host, { localOnly = false, archived = false 
   const pool = await poolView(client);
   const self = pool.self.value;
   const nodes = [...pool.nodes.value];
+  const defaults = { ...pool.defaults.value };
   pool.release();
   const cfg = loadConfig();
   const rows = await readDb(cfg, (db) => db.query<{ id: string; state: string }, []>("SELECT id, state FROM tasks").all());
-  const out: PoolTasks = { self, nodes, tasks: [], archived: [], localRows: new Map((rows ?? []).map((r) => [r.id, r.state])), unread: [] };
+  const out: PoolTasks = {
+    self, nodes, tasks: [], archived: [], localRows: new Map((rows ?? []).map((r) => [r.id, r.state])), unread: [], defaults,
+  };
   const members = nodes.filter((n) => n.status !== "removed").sort((x, y) => Number(y.nodeId === self) - Number(x.nodeId === self));
   /** One member's tasks, or why they are not listed (`null` when it is not to be asked). */
   const readMember = async (n: RosterNode): Promise<NodeTasks | string | null> => {
@@ -1207,8 +1221,8 @@ function withTask(
  * many. `archived`: those are read and listed too, in the table, each node's after its others, and no such lines. An
  * offline member's tasks cannot be read: a line on stderr says how many it had when last heard of. One that is online
  * but does not answer within `REMOTE_TASKS_MS` is reported on stderr. No tasks, no output. `json`: one JSON array of
- * the tasks the table would list instead, each task's node by its full id, its host null when unknown, and its
- * projects by id and name.
+ * the tasks the table would list instead, each task's node by its full id, its host null when unknown, its projects by
+ * id and name, and the model and effort its turns use (its own, else the pool's defaults).
  */
 function taskList(json: boolean, archived: boolean): Promise<number> {
   return withNode(async (client) => {
@@ -1224,6 +1238,8 @@ function taskList(json: boolean, archived: boolean): Promise<number> {
           host: hostname === undefined || hostname === shortId(t.nodeId) ? null : hostname,
           projects: t.projectIds.map((id, i) => ({ id, name: t.projects[i]! })),
           title: t.title,
+          model: t.model ?? pt.defaults.model,
+          effort: t.effort ?? pt.defaults.effort,
         };
       })));
       return 0;
@@ -1991,7 +2007,8 @@ function taskAcceptArgs(
  * `--model <m>`, `--effort <e>` and `--permission-mode <mode>` (once each), `--file <path>` (repeatable), and at most
  * one of `--node <id|prefix>` and `--here` (neither: `auto`). With no `--project` at all, `--rev` and `--edit` are `loose`: the start of the checkout's project, when
  * `task new` runs in a checkout (else a usage error, which `createTask` cannot tell yet). Null for a usage error;
- * `problem` for `--edit` without `--rev` after a `--project`, an effort that is not a level and a mode that is not one.
+ * `problem` for `--edit` without `--rev` after a `--project`, a model or effort `config set defaults.model` or
+ * `defaults.effort` would refuse (`modelProblem`, `effortProblem`), and a mode that is not one.
  */
 function taskNewArgs(
   args: string[],
@@ -2024,8 +2041,10 @@ function taskNewArgs(
   }
   const prompt = words.join(" ").trim() === "" ? null : words.join(" ");
   if (title !== undefined && title.trim() === "") return null;
-  if (turns.model !== undefined && turns.model.trim() === "") return null;
-  if (turns.effort !== undefined && !EFFORT_LEVELS.includes(turns.effort)) return { problem: `--effort must be one of ${EFFORT_LEVELS.join(", ")}` };
+  // What `config set defaults.model` and `defaults.effort` take.
+  const turnProblem = (turns.model === undefined ? null : modelProblem("--model", turns.model))
+    ?? (turns.effort === undefined ? null : effortProblem("--effort", turns.effort));
+  if (turnProblem !== null) return { problem: turnProblem };
   if (mode !== undefined) {
     const known = PERMISSION_MODES.find((m) => m === mode);
     if (known === undefined) return { problem: `--permission-mode must be one of ${PERMISSION_MODES.join(", ")}` };

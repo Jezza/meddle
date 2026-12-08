@@ -340,9 +340,11 @@ const GROUPS: Group[] = [
           "the prompt's first line when it cannot), unless it was renamed by then. With a prompt it returns once the " +
           "turn has started, not when it ends: follow it with `task watch` or in the dashboard. " +
           "--model (an alias such as opus or sonnet, or a model id) and --effort (low, medium, high, xhigh or max) " +
-          "set the model and effort of the task's turns; without them its turns take the pool's defaults.model and " +
-          "defaults.effort (see `config set`). --permission-mode (default, acceptEdits, bypassPermissions, plan, " +
-          "dontAsk or auto) is the mode its turns start in, the first included. All three can be changed later in the " +
+          "set the model and effort of this task's turns, every one of them, taking what `config set defaults.model` " +
+          "and `defaults.effort` take; without them its turns take the pool's defaults.model and defaults.effort, as " +
+          "they are when each turn starts (see `config set`). The task keeps them when it moves to another node, is " +
+          "retried, or is archived and restored; other tasks are not affected. --permission-mode (default, " +
+          "acceptEdits, bypassPermissions, plan, dontAsk or auto) is the mode its turns start in, the first included. All three can be changed later in the " +
           "dashboard. --file <path> attaches a file to the first prompt, once per file (at most 64 MB each; with " +
           "files and no prompt, the first turn gets the files alone). Without --node or --here, a task with files or " +
           "a permission mode goes only to a node whose meddle takes them; with --node, one that does not is refused. " +
@@ -358,7 +360,9 @@ const GROUPS: Group[] = [
           "`archived`. Archived tasks are left out: a line per node says how many it has. --archived lists them too, " +
           "each node's after its others. An offline member's tasks cannot be read; a line on stderr says how many it " +
           "had. --json prints one JSON array instead: each task's id, state, node (its full id), host (null when " +
-          "unknown), projects (each with its id and name) and title. Needs the node running.",
+          "unknown), projects (each with its id and name), title, and the model and effort its turns use (its own, from " +
+          "`task new --model`/`--effort` or the dashboard, else the pool's defaults.model and defaults.effort). Needs " +
+          "the node running.",
       },
       {
         name: "task prompt",

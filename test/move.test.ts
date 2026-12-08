@@ -530,6 +530,43 @@ test("a task moves to another node and back: the old row is replaced, and the no
   }
 }, 15_000);
 
+test("a task's own model and effort go with it to another node and back, and start every turn there, a retried one too, whatever the pool's defaults", async () => {
+  const { getTaskSettings } = await import("../src/store/records");
+  const { A, B, close } = await twoPoolNodes();
+  try {
+    const m = await turnedTask(A);
+    await peerReady(A, B);
+    await peerReady(B, A);
+    await A.runner.setModel(m.id, "claude-sonnet-5-5");
+    await A.runner.setEffort(m.id, "xhigh");
+    // The pool's defaults say otherwise; the task's own win.
+    A.pool.settings.set("defaults.model", "claude-haiku-5-5");
+    A.pool.settings.set("defaults.effort", "low");
+    const used: { node: string; model?: string; effort?: string }[] = [];
+    for (const [name, n] of [["A", A], ["B", B]] as const) {
+      n.hooks.engineInput = (id, input) => { if (id === m.id) used.push({ node: name, model: input.model, effort: input.effort }); };
+    }
+    await A.runner.moveTo(m.id, B.id, false);
+    await moveSettled(A.harness.harness);
+    await until("B's defaults", () => B.pool.settings.defaultModel(), "claude-haiku-5-5");
+    expect(getTaskSettings(B.db, m.id)).toEqual({ model: "claude-sonnet-5-5", effort: "xhigh" });
+    await promptAndWait(B, m.id, "On B.");
+    // A retry (an idle task carrying on after its last turn) is a turn like any other.
+    const idle = idleOn(B, m.id);
+    await B.runner.retry(m.id);
+    await idle;
+
+    await B.runner.moveTo(m.id, A.id, false);
+    await moveSettled(B.harness.harness);
+    expect(getTaskSettings(A.db, m.id)).toEqual({ model: "claude-sonnet-5-5", effort: "xhigh" });
+    await promptAndWait(A, m.id, "Home again.");
+    const own = { model: "claude-sonnet-5-5", effort: "xhigh" };
+    expect(used).toEqual([{ node: "B", ...own }, { node: "B", ...own }, { node: "A", ...own }]);
+  } finally {
+    await close();
+  }
+}, 20_000);
+
 test("a task moved off the home and back: each receiver takes the line from its row, its workspace names the same base, and only the holder writes the line", async () => {
   const { A, B, close } = await twoPoolNodes();
   try {

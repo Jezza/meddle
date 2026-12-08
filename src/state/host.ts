@@ -17,7 +17,7 @@ import { headChanges } from "../pool/heads";
 import { importProfile, profileWord } from "../profile";
 import type { ScopeSync } from "../scopes/sync";
 import type { PoolRuntime } from "../pool/runtime";
-import { EFFORT_LEVELS } from "../pool/settings";
+import { EFFORT_LEVELS, effortProblem, modelProblem } from "../pool/settings";
 import { acceptPeerLinks } from "../pool/sync";
 import { listBranchRows, listLineRows, rowChanges } from "../pool/rows";
 import { bookmarkList, gitImport, isJjRepo, JjError } from "../jj";
@@ -563,6 +563,10 @@ export function createNodeHost(deps: NodeHostDeps): Host {
       efforts,
       chosenModels,
       createTask: async ({ title: given, projects, prompt, attachments = [], node, model, effort, permissionMode }, ctx) => {
+        // What `defaults.model` and `defaults.effort` take, refused before anything is placed or written.
+        const turnProblem = (model === undefined ? null : modelProblem("model", model))
+          ?? (effort === undefined ? null : effortProblem("effort", effort));
+        if (turnProblem !== null) throw new Error(turnProblem);
         // Named here, before it goes anywhere, so that a peer of any version gets a title. Untitled, it starts with a
         // made-up name, not waiting on Haiku: the node it is on names it from its prompt afterwards.
         const title = initialTitle(given);

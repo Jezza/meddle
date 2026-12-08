@@ -381,11 +381,11 @@ test("task new --file uploads each file and sends it with the first prompt; --pe
   }
 }, 60_000);
 
-test("task new: --model, --effort and --permission-mode take a value once each, --file one each time; --effort is a level, --permission-mode a mode", async () => {
+test("task new: --model, --effort and --permission-mode take a value once each, --file one each time; --model and --effort what config set takes, --permission-mode a mode", async () => {
   const env = { MEDDLE_PORT: String(await closedPort()) };
   const run = (args: string[]) => meddle(["task", "new", "hi", ...args], env);
   for (const args of [
-    ["--model"], ["--model", ""], ["--model", "a", "--model", "b"], ["--effort"], ["--effort", "low", "--effort", "high"],
+    ["--model"], ["--model", "a", "--model", "b"], ["--effort"], ["--effort", "low", "--effort", "high"],
     ["--permission-mode"], ["--permission-mode", "plan", "--permission-mode", "auto"], ["--file"],
   ]) {
     const out = await run(args);
@@ -395,10 +395,19 @@ test("task new: --model, --effort and --permission-mode take a value once each, 
   const bad = await run(["--effort", "huge"]);
   expect(bad.code).toBe(2);
   expect(bad.stderr).toBe("meddle: --effort must be one of low, medium, high, xhigh, max\n");
+  // As `config set defaults.model` refuses them; refused before the node is asked (its port is closed).
+  const empty = await run(["--model", ""]);
+  expect(empty.code).toBe(2);
+  expect(empty.stderr).toBe("meddle: --model must not be empty\n");
+  for (const model of ["a\nb", "x".repeat(4097)]) {
+    const out = await run(["--model", model]);
+    expect(out.code).toBe(2);
+    expect(out.stderr).toBe("meddle: --model must be at most 4096 characters with no control characters\n");
+  }
   const badMode = await run(["--permission-mode", "yolo"]);
   expect(badMode.code).toBe(2);
   expect(badMode.stderr).toBe("meddle: --permission-mode must be one of default, acceptEdits, bypassPermissions, plan, dontAsk, auto\n");
-});
+}, 30_000);
 
 test("task new: --rev and --edit belong to the --project before them; --edit needs --rev", async () => {
   const env = { MEDDLE_PORT: String(await closedPort()) };
@@ -598,6 +607,10 @@ test("task list prints the pool's live tasks, this node's first, each with its n
     const first = await createTask(A, { title: "first on A", projectIds: [A.project.id] });
     const loose = await createTask(A, { title: "no project", projectIds: [] });
     const onB = await createTask(B, { title: "on B", projectIds: [B.project.id] });
+    // Their own model and effort, where they chose them; an archived task keeps its own.
+    await A.runner.setModel(first.id, "claude-sonnet-5-5");
+    await A.runner.setEffort(first.id, "high");
+    await A.runner.setEffort(loose.id, "max");
     await A.runner.archive(loose.id);
     const out = await meddle(["task", "list"], env);
     expect(out.stderr).toBe("");
@@ -625,11 +638,14 @@ test("task list prints the pool's live tasks, this node's first, each with its n
       [onB.id, "idle", sb, hb, "a", "on B"],
     ]);
 
-    // --json: the live tasks as one JSON array, each node by its full id, each project by its id and name; with
-    // --archived, the archived ones too.
-    const firstJson = { id: first.id, state: "idle", node: A.id, host: ha, projects: [{ id: A.project.id, name: "a" }], title: "first on A" };
-    const looseJson = { id: loose.id, state: "archived", node: A.id, host: ha, projects: [], title: "no project" };
-    const onBJson = { id: onB.id, state: "idle", node: B.id, host: hb, projects: [{ id: B.project.id, name: "a" }], title: "on B" };
+    // --json: the live tasks as one JSON array, each node by its full id, each project by its id and name, with the
+    // model and effort its turns use (its own, else the pool's defaults); with --archived, the archived ones too.
+    const firstJson = {
+      id: first.id, state: "idle", node: A.id, host: ha, projects: [{ id: A.project.id, name: "a" }], title: "first on A",
+      model: "claude-sonnet-5-5", effort: "high",
+    };
+    const looseJson = { id: loose.id, state: "archived", node: A.id, host: ha, projects: [], title: "no project", model: "opus", effort: "max" };
+    const onBJson = { id: onB.id, state: "idle", node: B.id, host: hb, projects: [{ id: B.project.id, name: "a" }], title: "on B", model: "opus", effort: "medium" };
     const json = await meddle(["task", "list", "--json"], env);
     expect(json.stderr).toBe("");
     expect(json.code).toBe(0);
@@ -640,6 +656,10 @@ test("task list prints the pool's live tasks, this node's first, each with its n
       expect(JSON.parse(both.stdout)).toEqual([firstJson, looseJson, onBJson]);
     }
     expect(await meddle(["task", "list", "--archived", "--archived"], env)).toMatchObject({ code: 2, stdout: "" });
+    // The pool's defaults changed: a task that chose none follows them, one that chose its own keeps it.
+    expect(await meddle(["config", "set", "defaults.model", "claude-haiku-5-5"], env)).toMatchObject({ code: 0, stderr: "" });
+    const after = await meddle(["task", "list", "--json"], env);
+    expect(JSON.parse(after.stdout)).toEqual([firstJson, { ...onBJson, model: "claude-haiku-5-5" }]);
 
     // A task is named by a unique prefix, and acted on at the node holding it, from this one: even when this node
     // keeps a row of it from before it moved away, `delete` goes to where it lives (and an idle task is refused).
